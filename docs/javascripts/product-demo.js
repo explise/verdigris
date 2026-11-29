@@ -84,53 +84,86 @@ document.addEventListener('visibilitychange', schedule);
 render(0);
 schedule();
 
-// A short sweep passes through a field of event traces, then settles.
-const canvas = document.querySelector('.signal canvas');
-const ctx = canvas.getContext('2d');
-let frame;
-function drawSignal() {
-  cancelAnimationFrame(frame);
-  if (!ctx) return;
-  const width = canvas.clientWidth;
-  const height = canvas.clientHeight;
-  const scale = Math.min(devicePixelRatio, 1.5);
-  canvas.width = Math.round(width * scale);
-  canvas.height = Math.round(height * scale);
-  ctx.scale(scale, scale);
-  const start = performance.now();
-  function draw(now) {
-    const t = reduced.matches ? 1 : Math.min((now - start) / 4600, 1);
-    ctx.clearRect(0, 0, width, height);
-    const color = ctx.createLinearGradient(0, 0, width, 0);
-    color.addColorStop(0, 'rgba(62,120,111,0)');
-    color.addColorStop(.30, '#336958');
-    color.addColorStop(.64, '#a5f1bb');
-    color.addColorStop(.83, '#f1c491');
-    color.addColorStop(1, '#b76d45');
-    ctx.strokeStyle = color;
-    for (let line = 0; line < 62; line++) {
-      const depth = line / 61;
-      ctx.globalAlpha = .32 + depth * .53;
-      ctx.beginPath();
-      for (let step = 0; step <= 170; step++) {
-        const x = step / 170;
-        const crest = x - .60 - depth * .16;
-        const peak = Math.exp(-crest * crest * 58);
-        const ripple = Math.sin(13 * x - depth * 4 - t * 3.2);
-        const echo = Math.sin(x * 30 + depth * 6 - t * 2);
-        const y = .41 + depth * .46 - peak * (.31 + .19 * ripple) + echo * peak * .055 + .035 * Math.sin(x * 11 + depth * 5);
-        if (step === 0) ctx.moveTo(0, y * height);
-        else ctx.lineTo(x * width, y * height);
-      }
-      ctx.stroke();
-    }
-    if (t < 1) frame = requestAnimationFrame(draw);
-  }
-  draw(start);
-}
-new ResizeObserver(drawSignal).observe(canvas);
 reduced.addEventListener('change', () => {
   if (reduced.matches) playing = false;
   schedule();
-  drawSignal();
 });
+
+// Keep the same SVG records through all four scenes. Chapter centers are the
+// keyframes, so scrolling backwards retraces the same path.
+const story = document.querySelector('.log-story');
+const chapters = [...story.querySelectorAll('.chapter')];
+const records = [...story.querySelectorAll('.log-record')];
+const objects = [...story.querySelectorAll('.parquet-object')];
+const bucket = [...story.querySelectorAll('#vessel-back, #vessel-front')];
+const resultFrame = story.querySelector('#result-frame');
+const mobileStory = matchMedia('(max-width:740px)');
+const clamp = value => Math.max(0, Math.min(1, value));
+const mix = (from, to, progress) => from + (to - from) * progress;
+function ease(value) {
+  const t = clamp(value);
+  return t * t * (3 - 2 * t);
+}
+function pose(node, x, y, scale, opacity) {
+  node.setAttribute('transform', 'translate(' + x + ' ' + y + ') scale(' + scale + ')');
+  node.style.opacity = opacity;
+}
+const openedAt = performance.now();
+let requested = false;
+function paintStory(now) {
+  requested = false;
+  const first = chapters[0].getBoundingClientRect();
+  const last = chapters[3].getBoundingClientRect();
+  if (last.bottom < 0 || first.top > innerHeight) return;
+  const focalY = innerHeight * (mobileStory.matches ? .70 : .45);
+  const centers = chapters.map(chapter => {
+    const rect = chapter.getBoundingClientRect();
+    return rect.top + rect.height / 2;
+  });
+  let progress = 0;
+  for (let i = 0; i < centers.length - 1; i++) {
+    progress += clamp((focalY - centers[i]) / (centers[i + 1] - centers[i]));
+  }
+  if (reduced.matches) progress = Math.round(progress);
+  const opening = reduced.matches ? 1 : ease((now - openedAt) / 1000);
+  const merge = ease(progress);
+  const deposit = ease(progress - 1);
+  const query = ease(progress - 2);
+  objects.forEach((object, i) => {
+    const x = mix(i === 0 ? 216 : 424, 320, deposit);
+    pose(object, x, mix(245, 385, deposit), mix(1, .4, deposit),
+      ease((progress - .45) / .45) * (1 - ease((deposit - .64) / .35)));
+  });
+  bucket.forEach(node => pose(node, 0, 0, 1, ease((progress - 1.03) / .37) * (1 - query)));
+  resultFrame.style.opacity = ease((query - .15) / .5);
+  let resultIndex = 0;
+  records.forEach(record => {
+    const error = record.dataset.level === 'ERROR';
+    const startX = mix(190, Number(record.dataset.x), opening);
+    const startY = mix(220, Number(record.dataset.y), opening);
+    const targetX = error ? 216 : 424;
+    let x = mix(startX, targetX - 24, merge);
+    let y = mix(startY, 245, merge);
+    let scale = mix(1, .18, merge);
+    let opacity = (1 - ease((merge - .62) / .38)) * mix(.2, 1, opening);
+    if (progress >= 2 && error) {
+      x = mix(304, 82, query);
+      y = mix(370, 236 + resultIndex * 58, query);
+      scale = mix(.15, 1, query);
+      opacity = query;
+      resultIndex++;
+    }
+    pose(record, x, y, scale, opacity);
+  });
+  if (opening < 1) requestStory();
+}
+function requestStory() {
+  if (!requested) {
+    requested = true;
+    requestAnimationFrame(paintStory);
+  }
+}
+addEventListener('scroll', requestStory, {passive: true});
+new ResizeObserver(requestStory).observe(story);
+reduced.addEventListener('change', requestStory);
+requestStory();
