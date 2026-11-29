@@ -138,7 +138,7 @@ docker run -d --name "$nonce-trace" --network "$net" --log-opt max-size=8m --log
 # Prove the pinned client is receiving the PUT stream before starting timed load.
 for attempt in {1..10}; do
   printf 'trace fixture preflight\n' | mc_run pipe local/verdigris/_trace_probe >/dev/null
-  if docker logs "$nonce-trace" 2>&1 | rg -q _trace_probe; then break; fi
+  if docker logs "$nonce-trace" 2>&1 | grep -F _trace_probe >/dev/null; then break; fi
   if [[ "$attempt" == 10 ]]; then docker logs --tail 5 "$nonce-trace" >&2; exit 1; fi
   sleep 1
 done
