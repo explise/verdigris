@@ -50,6 +50,10 @@ green."
 If you add a check, add it to `scripts/verify.sh` **and** `.github/workflows/`
 together, or the two silently diverge.
 
+The MinIO CAS lane runs separately in `.github/workflows/minio-s3.yml`.
+It uses a disposable loopback container and needs no cloud credentials. The
+offline `scripts/verify.sh` suite does not run this container-backed lane.
+
 Per-path routing mirrors the workflows' `paths:` filters:
 
 | Edited | Runs | Time |
