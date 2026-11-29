@@ -260,11 +260,56 @@ async fn free_text_pruning_never_changes_results() {
     let from_pruned = engine::query_table_json(store.clone(), "logs", &pruned, &sql, &limits())
         .await
         .expect("pruned query");
-    let from_all = engine::query_table_json(store, "logs", &all, &sql, &limits())
+    let from_all = engine::query_table_json(store.clone(), "logs", &all, &sql, &limits())
         .await
         .expect("full query");
     assert_eq!(from_pruned.len(), 20, "all auth rows found");
     assert_eq!(from_pruned, from_all, "pruning must not change results");
+
+    use object_store::path::Path as ObjPath;
+    use object_store::ObjectStoreExt;
+
+    // Leave index entries for other files while the matching file's entry
+    // is missing. The planner must keep that file even when its neighbors
+    // can still be pruned.
+    let mut partial_index = manifest.extract_trigrams();
+    let matching = manifest
+        .files
+        .iter()
+        .find(|file| file.tier == Tier::Hot)
+        .unwrap();
+    assert!(partial_index.by_path.remove(&matching.path).is_some());
+    partial_index.row_groups_by_path.remove(&matching.path);
+    let path = ObjPath::from("logs/_metadata/trigrams.json");
+    store
+        .put(&path, serde_json::to_vec(&partial_index).unwrap().into())
+        .await
+        .unwrap();
+
+    for expected_files in [1, all.len()] {
+        let reloaded = Ingestor::new(store.clone(), "logs")
+            .load_manifest_for(&preds)
+            .await
+            .expect("load manifest while text index coverage is incomplete");
+        let selected: Vec<_> = select_files(
+            &reloaded,
+            &[Tier::Hot, Tier::Warm, Tier::Cold],
+            None,
+            &preds,
+        )
+        .into_iter()
+        .map(|file| IndexedFile::plan(file, &preds))
+        .collect();
+        assert_eq!(selected.len(), expected_files);
+        let actual = engine::query_table_json(store.clone(), "logs", &selected, &sql, &limits())
+            .await
+            .expect("query with incomplete text index coverage");
+        assert_eq!(actual, from_all);
+
+        if expected_files == 1 {
+            store.delete(&path).await.unwrap();
+        }
+    }
 }
 
 // The Arrow wire must stay decodable by plain IPC readers: no Utf8View/BinaryView
