@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="{{ page.meta.description | e }}">
+  <title>Verdigris · SQL for logs in your S3 bucket</title>
+  <link rel="canonical" href="{{ page.canonical_url }}">
+  <link rel="icon" href="{{ 'assets/favicon.svg' | url }}">
+  <link rel="stylesheet" href="{{ 'stylesheets/product.css' | url }}">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="mast">
+    <a class="wordmark" href="{{ '.' | url }}"><img src="{{ 'assets/logo.svg' | url }}" alt="" width="32" height="32">Verdigris</a>
+    <nav aria-label="Main navigation"><a href="{{ 'getting-started/' | url }}">Docs</a><a href="{{ config.repo_url }}">GitHub ↗</a></nav>
+  </header>
+  <main id="main">{{ page.content }}</main>
+  <footer><span>Verdigris</span><a href="{{ config.repo_url }}/blob/main/LICENSE">Apache 2.0 license ↗</a></footer>
+</body>
+</html>
