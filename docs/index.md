@@ -1,42 +1,42 @@
 ---
 title: Verdigris
 template: product.html
-description: Self-hosted log storage for S3. Keep logs in open Parquet files, query them with SQL, and estimate retrieval charges before you scan.
+description: Query your logs in S3 with SQL. Verdigris is an open-source log engine that stores Parquet in your bucket and estimates what a scan will cost.
 ---
 
-<section class="hero" markdown>
-<div class="pitch" markdown>
-<p class="edition">Open source <span> / </span> Alpha</p>
+<section class="intro" markdown>
+<p class="release"><i></i> Open-source log engine <span>Alpha</span></p>
 
-# Your logs.<br><em>Your bucket.</em>
+# Log analytics on <em>your S3.</em>
 
-Verdigris turns your S3 bucket into a SQL log store. Keep the data in Parquet and see what a query will scan before you run it.
+Send logs to your bucket as Parquet. Search them with SQL and see the estimated retrieval cost before you run a query.
 
-[Try it locally →](getting-started.md#evaluate-locally){ .button }
-[How it works ↓](#engine){ .quiet }
+[Get started locally →](getting-started.md#evaluate-locally){ .primary }
+[View on GitHub ↗](https://github.com/explise/verdigris){ .secondary }
 
-</div>
-<figure class="specimen">
-<img src="assets/log-strata.webp" width="1140" height="855" alt="An isometric landscape cut open to reveal layers of green and copper.">
-<figcaption>Storage strata <span> / </span> Parquet on S3</figcaption>
-</figure>
 </section>
 
-<section class="engine" id="engine" markdown>
+<section class="showcase" aria-label="Product tour">
+<div class="tour-bar"><strong>Product tour</strong><div class="controls" aria-label="Select a product view" hidden><button type="button" data-view="logs" aria-pressed="true">Logs explorer</button><button type="button" data-view="storage" aria-pressed="false">Storage tiers</button></div></div>
+<figure id="logs"><a href="assets/explorer-logs.webp" aria-label="Open the full-size Logs explorer screenshot"><img src="assets/explorer-logs.webp" width="1280" height="720" alt="Verdigris Logs explorer with a query editor, a scan estimate, an activity histogram, and matching log events."></a><figcaption>Logs explorer <span>Demo data · Select image to enlarge</span></figcaption></figure>
+<figure id="storage" hidden><a href="assets/explorer-storage.webp" aria-label="Open the full-size storage tiers screenshot"><img loading="lazy" src="assets/explorer-storage.webp" width="1280" height="720" alt="Verdigris storage view showing hot, warm, and cold tiers, object counts, and lifecycle policy."></a><figcaption>Storage tiers <span>Demo data · Select image to enlarge</span></figcaption></figure>
+</section>
+
+<section class="workflow" aria-label="Storage and query workflow" markdown>
 <div markdown>
 
-## Find the services<br>logging errors.
+## From collector to query
 
-Query your stored logs in place with Apache DataFusion. Group by service, filter by severity, or follow a trace with SQL.
+Send events over HTTP or OTLP. Verdigris batches them into Parquet files in S3. Apache DataFusion reads the files selected for your query.
 
-[Explore querying →](querying.md){ .quiet }
+[Connect a collector →](sending-logs.md)
 
 </div>
-<div class="sample" markdown>
-<p>Example query <span>SQL</span></p>
+<div class="query" markdown>
+<p>Find errors by service <span>SQL</span></p>
 
 ```sql
-SELECT service, COUNT(*) AS errors
+SELECT service, count(*) AS errors
 FROM logs
 WHERE level = 'ERROR'
 GROUP BY service
@@ -46,23 +46,14 @@ ORDER BY errors DESC;
 </div>
 </section>
 
-<section class="details" aria-label="Storage and scan costs" markdown>
+<section class="deploy" markdown>
 <div markdown>
 
-## Inside your bucket
+## Run Verdigris
 
-Verdigris batches incoming events into compressed Parquet files. A manifest tracks the files, and compaction merges small writes over time.
-
-[Read the architecture →](ARCHITECTURE.md)
+Start locally with sample logs, or connect your own bucket on EKS.
 
 </div>
-<div markdown>
-
-## Before you scan
-
-Estimate how many bytes a query will read and what retrieval may cost. The estimate uses the same file selection rules as the query engine.
-
-[Understand scan costs →](cost.md)
-
-</div>
+[Local quickstart →](getting-started.md#evaluate-locally){ .primary }
+[Install on EKS →](install.md){ .secondary }
 </section>

@@ -4,18 +4,31 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="description" content="{{ page.meta.description | e }}">
-  <title>Verdigris · SQL for logs in your S3 bucket</title>
+  <title>Verdigris · Log analytics on your S3</title>
   <link rel="canonical" href="{{ page.canonical_url }}">
   <link rel="icon" href="{{ 'assets/favicon.svg' | url }}">
   <link rel="stylesheet" href="{{ 'stylesheets/product.css' | url }}">
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
-  <header class="mast">
-    <a class="wordmark" href="{{ '.' | url }}"><img src="{{ 'assets/logo.svg' | url }}" alt="" width="32" height="32">Verdigris</a>
-    <nav aria-label="Main navigation"><a href="{{ 'getting-started/' | url }}">Docs</a><a href="{{ config.repo_url }}">GitHub ↗</a></nav>
-  </header>
+  <header><div class="bar">
+    <a class="brand" href="{{ '.' | url }}"><img src="{{ 'assets/logo.svg' | url }}" alt="" width="32" height="32">Verdigris</a>
+    <nav aria-label="Main navigation"><a href="{{ 'getting-started/' | url }}">Docs</a><a href="{{ 'ARCHITECTURE/' | url }}">Architecture</a><a href="{{ config.repo_url }}">GitHub ↗</a></nav>
+  </div></header>
   <main id="main">{{ page.content }}</main>
-  <footer><span>Verdigris</span><a href="{{ config.repo_url }}/blob/main/LICENSE">Apache 2.0 license ↗</a></footer>
+  <footer><b>Verdigris</b><a href="{{ config.repo_url }}/blob/main/LICENSE">Apache 2.0 license ↗</a></footer>
+  <script>
+    const controls = document.querySelector('.controls');
+    controls.hidden = false;
+    controls.addEventListener('click', event => {
+      const selected = event.target.closest('button');
+      if (!selected) return;
+      for (const button of controls.querySelectorAll('button')) {
+        const active = button === selected;
+        button.setAttribute('aria-pressed', String(active));
+        document.getElementById(button.dataset.view).hidden = !active;
+      }
+    });
+  </script>
 </body>
 </html>
