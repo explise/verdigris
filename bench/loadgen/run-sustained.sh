@@ -63,6 +63,30 @@ done
 # minimum free-drive threshold while every upload is rejected.
 printf 'fixture preflight\n' | mc_run pipe local/verdigris/_benchmark_probe
 mc_run rm local/verdigris/_benchmark_probe
+project_put_trace() {
+  python3 -c '
+import json
+import sys
+
+stream = sys.stdin.read()
+decoder = json.JSONDecoder()
+offset = 0
+while (start := stream.find("{", offset)) >= 0:
+    try:
+        value, offset = decoder.raw_decode(stream, start)
+    except ValueError:
+        offset = start + 1
+        continue
+    record = value.get("trace", value)
+    if not isinstance(record, dict):
+        continue
+    operation = record.get("api") or record.get("funcname") or ""
+    duration = record.get("duration")
+    path = record.get("path")
+    if operation.endswith("PutObject") and isinstance(path, str) and type(duration) is int:
+        print(json.dumps({k: record.get(k) for k in ("time", "path", "duration", "statusCode")}))
+'
+}
 start_put_trace() {
 # Scope server tracing to the measurement window. Never use verbose output.
 docker run -d --name "$nonce-trace" --network "$net" --log-opt max-size=8m --log-opt max-file=1 \
@@ -71,7 +95,7 @@ docker run -d --name "$nonce-trace" --network "$net" --log-opt max-size=8m --log
 # Prove the pinned client is receiving the PUT stream before starting timed load.
 for attempt in {1..10}; do
   printf 'trace fixture preflight\n' | mc_run pipe local/verdigris/_trace_probe >/dev/null
-  if docker logs "$nonce-trace" 2>&1 | grep -F _trace_probe >/dev/null; then break; fi
+  if docker logs "$nonce-trace" 2>&1 | project_put_trace | grep -F _trace_probe >/dev/null; then break; fi
   if [[ "$attempt" == 10 ]]; then
     echo 'No MinIO trace event arrived for the fixture PUT.' >&2
     docker inspect --format '{{.State.Status}} exit={{.State.ExitCode}}' "$nonce-trace" >&2
@@ -196,13 +220,9 @@ while kill -0 "$load_pid" 2>/dev/null; do
 done
 wait "$load_pid"
 wait "$pressure_pid"
-docker logs "$nonce-trace" 2>/dev/null |
-  jq -c 'select((.funcname // .trace.funcname // .api // "") | test("PutObject$"))
-    | (.trace // .)
-    | {time, path: (.path // .http.reqInfo.path), duration, statusCode: (.statusCode // .http.respInfo.statusCode)}' \
-  > "$out/minio-put-trace.jsonl"
+docker stop -t 1 "$nonce-trace" >/dev/null || true
+docker logs "$nonce-trace" 2>&1 | project_put_trace > "$out/minio-put-trace.jsonl" || true
 stop_put_trace
-test -s "$out/minio-put-trace.jsonl"
 
 if [[ "${PROFILE_INGEST_PHASES:-0}" == 1 ]]; then
   capture_phases final
@@ -219,3 +239,5 @@ wait_ready
 python3 -B bench/loadgen/check-sustained.py snapshot --url "$url" --table logs "${snapshot_args[@]}" --out "$out/after.json"
 python3 -B bench/loadgen/check-sustained.py verify --run "$out/run.json" --before "$out/before.json" \
   --after "$out/after.json" --out "$out/recovery.json"
+
+test -s "$out/minio-put-trace.jsonl"
