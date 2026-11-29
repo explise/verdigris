@@ -14,13 +14,15 @@ pub enum IngestPhase {
     TrigramSerialize,
     TrigramPut,
     ManifestLoad,
+    ManifestRead,
+    ManifestDecode,
     ManifestCas,
     CompactLockWait,
     CompactPass,
 }
 
 impl IngestPhase {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::Parse,
         Self::Encode,
         Self::ObjectPut,
@@ -31,6 +33,8 @@ impl IngestPhase {
         Self::TrigramSerialize,
         Self::TrigramPut,
         Self::ManifestLoad,
+        Self::ManifestRead,
+        Self::ManifestDecode,
         Self::ManifestCas,
         Self::CompactLockWait,
         Self::CompactPass,
@@ -48,6 +52,8 @@ impl IngestPhase {
             Self::TrigramSerialize => "trigram_serialize",
             Self::TrigramPut => "trigram_put",
             Self::ManifestLoad => "manifest_load",
+            Self::ManifestRead => "manifest_read",
+            Self::ManifestDecode => "manifest_decode",
             Self::ManifestCas => "manifest_cas",
             Self::CompactLockWait => "compact_lock_wait",
             Self::CompactPass => "compact_pass",
