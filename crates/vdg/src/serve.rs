@@ -33,7 +33,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use futures::Stream;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
@@ -4319,16 +4319,18 @@ mod tests {
             failures: std::sync::atomic::AtomicUsize::new(1),
         });
         let mut cache = None;
+        let mut timing = AuditBatchTiming::default();
         commit_audit_batch(
             &store,
             "t",
             &mut cache,
             vec![audit_rec(1)],
             &verdigris_core::clock::SimClock::new(0),
-            &mut AuditBatchTiming::default(),
+            &mut timing,
         )
         .await
         .unwrap();
+        assert_eq!(timing.attempts, 2);
         let (doc, _) = load_audit(&inner, "t").await.unwrap();
         assert_eq!(doc.queries.len(), 1);
         assert_eq!(doc.queries[0].id, "audit-1");
@@ -4384,16 +4386,18 @@ mod tests {
                 .as_deref(),
             Some(initial_etag.as_str()),
         );
+        let mut timing = AuditBatchTiming::default();
         commit_audit_batch(
             &store,
             table,
             &mut stale,
             vec![audit_rec(2)],
             &verdigris_core::clock::SimClock::new(0),
-            &mut AuditBatchTiming::default(),
+            &mut timing,
         )
         .await
         .unwrap();
+        assert_eq!(timing.attempts, 2);
         let (durable, _) = load_audit(&store, table).await.unwrap();
         let ids: Vec<_> = durable
             .queries
@@ -4549,18 +4553,14 @@ mod tests {
             .await
             .expect("single permit");
         // Nothing else can be admitted; the old code created a second permit.
-        assert!(
-            admission
-                .admit(false, Duration::from_millis(5))
-                .await
-                .is_err()
-        );
-        assert!(
-            admission
-                .admit(true, Duration::from_millis(5))
-                .await
-                .is_err()
-        );
+        assert!(admission
+            .admit(false, Duration::from_millis(5))
+            .await
+            .is_err());
+        assert!(admission
+            .admit(true, Duration::from_millis(5))
+            .await
+            .is_err());
     }
 
     #[tokio::test]
