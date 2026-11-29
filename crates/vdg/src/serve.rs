@@ -415,10 +415,12 @@ fn audit_path(table: &str) -> ObjPath {
     ObjPath::from(format!("{table}/_audit/query-history.json"))
 }
 
-/// Load the persisted audit doc plus its version (for a CAS write-back).
-/// Missing → empty; a parse error also yields empty (a corrupt audit doc must
-/// not take queries down) but preserves the version so the next append repairs it.
-async fn load_audit(s: &Store, table: &str) -> anyhow::Result<(AuditDoc, Option<UpdateVersion>)> {
+/// Missing → empty. Keep the version of any existing object so the append
+/// can repair invalid JSON with a conditional write.
+async fn read_audit(
+    s: &Store,
+    table: &str,
+) -> anyhow::Result<(bytes::Bytes, Option<UpdateVersion>)> {
     match s.get(&audit_path(table)).await {
         Ok(res) => {
             let version = Some(UpdateVersion {
@@ -426,12 +428,16 @@ async fn load_audit(s: &Store, table: &str) -> anyhow::Result<(AuditDoc, Option<
                 version: res.meta.version.clone(),
             });
             let bytes = res.bytes().await.context("reading audit doc")?;
-            let doc = serde_json::from_slice(&bytes).unwrap_or_default();
-            Ok((doc, version))
+            Ok((bytes, version))
         }
-        Err(object_store::Error::NotFound { .. }) => Ok((AuditDoc::default(), None)),
+        Err(object_store::Error::NotFound { .. }) => Ok((bytes::Bytes::new(), None)),
         Err(e) => Err(e).context("loading audit doc"),
     }
+}
+
+async fn load_audit(s: &Store, table: &str) -> anyhow::Result<(AuditDoc, Option<UpdateVersion>)> {
+    let (bytes, version) = read_audit(s, table).await?;
+    Ok((serde_json::from_slice(&bytes).unwrap_or_default(), version))
 }
 
 /// Append one record to the persisted audit doc under optimistic CAS: reload,
@@ -508,15 +514,36 @@ fn append_records_to_doc(doc: &mut AuditDoc, records: Vec<QueryRecord>) {
     }
 }
 
+#[derive(Default)]
+struct AuditBatchTiming {
+    read_us: u64,
+    decode_us: u64,
+    prepare_us: u64,
+    conditional_put_us: u64,
+    plain_put_us: u64,
+    backoff_us: u64,
+    attempts: u32,
+}
+
 async fn commit_audit_batch(
     s: &Store,
     table: &str,
     cache: &mut Option<AuditCache>,
     records: Vec<QueryRecord>,
+    clock: &dyn Clock,
+    timing: &mut AuditBatchTiming,
 ) -> anyhow::Result<()> {
+    let now = || clock.monotonic_micros();
     for attempt in 0..8 {
+        timing.attempts += 1;
         if cache.is_none() {
-            let (doc, version) = load_audit(s, table).await?;
+            let read_start = now();
+            let loaded = read_audit(s, table).await;
+            let decode_start = now();
+            timing.read_us += decode_start.saturating_sub(read_start);
+            let (bytes, version) = loaded?;
+            let doc = serde_json::from_slice(&bytes).unwrap_or_default();
+            timing.decode_us += now().saturating_sub(decode_start);
             *cache = Some(AuditCache {
                 doc,
                 version,
@@ -524,13 +551,17 @@ async fn commit_audit_batch(
             });
         }
         let entry = cache.as_mut().expect("just loaded");
+        let prepare_start = now();
         let mut doc = entry.doc.clone();
         append_records_to_doc(&mut doc, records.clone());
-        let bytes = serde_json::to_vec(&doc).context("serializing audit doc")?;
+        let serialized = serde_json::to_vec(&doc);
+        timing.prepare_us += now().saturating_sub(prepare_start);
+        let bytes = serialized.context("serializing audit doc")?;
         if entry.no_cas {
-            s.put(&audit_path(table), bytes.into())
-                .await
-                .context("writing audit doc (no-CAS fallback)")?;
+            let put_start = now();
+            let written = s.put(&audit_path(table), bytes.into()).await;
+            timing.plain_put_us += now().saturating_sub(put_start);
+            written.context("writing audit doc (no-CAS fallback)")?;
             entry.doc = doc;
             return Ok(());
         }
@@ -538,7 +569,8 @@ async fn commit_audit_batch(
             Some(v) => PutMode::Update(v.clone()),
             None => PutMode::Create,
         };
-        match s
+        let put_start = now();
+        let written = s
             .put_opts(
                 &audit_path(table),
                 bytes.clone().into(),
@@ -547,8 +579,9 @@ async fn commit_audit_batch(
                     ..Default::default()
                 },
             )
-            .await
-        {
+            .await;
+        timing.conditional_put_us += now().saturating_sub(put_start);
+        match written {
             Ok(res) => {
                 entry.doc = doc;
                 entry.version = match (res.e_tag, res.version) {
@@ -568,9 +601,10 @@ async fn commit_audit_batch(
             }
             Err(object_store::Error::NotImplemented { .. }) => {
                 entry.no_cas = true;
-                s.put(&audit_path(table), bytes.into())
-                    .await
-                    .context("writing audit doc (no-CAS fallback)")?;
+                let put_start = now();
+                let written = s.put(&audit_path(table), bytes.into()).await;
+                timing.plain_put_us += now().saturating_sub(put_start);
+                written.context("writing audit doc (no-CAS fallback)")?;
                 entry.doc = doc;
                 entry.version = None;
                 return Ok(());
@@ -579,7 +613,9 @@ async fn commit_audit_batch(
                 // A transient store error is not a conflict: retry the same
                 // cached doc a few times before releasing the handler fail-open.
                 if attempt < 3 {
+                    let backoff_start = now();
                     tokio::time::sleep(Duration::from_millis(10 * (attempt as u64 + 1))).await;
+                    timing.backoff_us += now().saturating_sub(backoff_start);
                     continue;
                 }
                 return Err(e).context("committing audit doc");
@@ -611,9 +647,11 @@ async fn audit_worker(
         }
         let batch_started_us = clock.monotonic_micros();
         let records: Vec<QueryRecord> = batch.iter().map(|j| j.rec.clone()).collect();
-        let result = commit_audit_batch(&s, &table, &mut cache, records)
-            .await
-            .map_err(|e| format!("{e:#}"));
+        let mut timing = AuditBatchTiming::default();
+        let result =
+            commit_audit_batch(&s, &table, &mut cache, records, clock.as_ref(), &mut timing)
+                .await
+                .map_err(|e| format!("{e:#}"));
         let batch_elapsed_us = clock.monotonic_micros().saturating_sub(batch_started_us);
         match &result {
             Ok(()) => {
@@ -638,6 +676,13 @@ async fn audit_worker(
                     before_batch_us = batch_started_us.saturating_sub(job.audit_started_us),
                     batch_elapsed_us,
                     persisted = result.is_ok(),
+                    audit_read_us = timing.read_us,
+                    audit_decode_us = timing.decode_us,
+                    audit_prepare_us = timing.prepare_us,
+                    audit_conditional_put_us = timing.conditional_put_us,
+                    audit_plain_put_us = timing.plain_put_us,
+                    audit_backoff_us = timing.backoff_us,
+                    audit_attempts = timing.attempts,
                     "audit acknowledgement receiver closed before worker reply"
                 );
             }
@@ -4274,9 +4319,18 @@ mod tests {
             failures: std::sync::atomic::AtomicUsize::new(1),
         });
         let mut cache = None;
-        commit_audit_batch(&store, "t", &mut cache, vec![audit_rec(1)])
-            .await
-            .unwrap();
+        let mut timing = AuditBatchTiming::default();
+        commit_audit_batch(
+            &store,
+            "t",
+            &mut cache,
+            vec![audit_rec(1)],
+            &verdigris_core::clock::SimClock::new(0),
+            &mut timing,
+        )
+        .await
+        .unwrap();
+        assert_eq!(timing.attempts, 2);
         let (doc, _) = load_audit(&inner, "t").await.unwrap();
         assert_eq!(doc.queries.len(), 1);
         assert_eq!(doc.queries[0].id, "audit-1");
@@ -4306,9 +4360,16 @@ mod tests {
             version: Some(version),
             no_cas: false,
         });
-        commit_audit_batch(&store, table, &mut first, vec![audit_rec(1)])
-            .await
-            .unwrap();
+        commit_audit_batch(
+            &store,
+            table,
+            &mut first,
+            vec![audit_rec(1)],
+            &verdigris_core::clock::SimClock::new(0),
+            &mut AuditBatchTiming::default(),
+        )
+        .await
+        .unwrap();
         let (_, written_version) = load_audit(&store, table).await.unwrap();
         assert_ne!(
             written_version.unwrap().e_tag.as_deref(),
@@ -4325,9 +4386,18 @@ mod tests {
                 .as_deref(),
             Some(initial_etag.as_str()),
         );
-        commit_audit_batch(&store, table, &mut stale, vec![audit_rec(2)])
-            .await
-            .unwrap();
+        let mut timing = AuditBatchTiming::default();
+        commit_audit_batch(
+            &store,
+            table,
+            &mut stale,
+            vec![audit_rec(2)],
+            &verdigris_core::clock::SimClock::new(0),
+            &mut timing,
+        )
+        .await
+        .unwrap();
+        assert_eq!(timing.attempts, 2);
         let (durable, _) = load_audit(&store, table).await.unwrap();
         let ids: Vec<_> = durable
             .queries
@@ -4367,9 +4437,25 @@ mod tests {
         assert!(rec_a.id.ends_with("-0") && rec_b.id.ends_with("-0"));
         assert_ne!(rec_a.id, rec_b.id);
         let (mut ca, mut cb) = (None, None);
+        let mut timing_a = AuditBatchTiming::default();
+        let mut timing_b = AuditBatchTiming::default();
         let (ra, rb) = tokio::join!(
-            commit_audit_batch(&s, "t", &mut ca, vec![rec_a.clone()]),
-            commit_audit_batch(&s, "t", &mut cb, vec![rec_b.clone()]),
+            commit_audit_batch(
+                &s,
+                "t",
+                &mut ca,
+                vec![rec_a.clone()],
+                clock.as_ref(),
+                &mut timing_a
+            ),
+            commit_audit_batch(
+                &s,
+                "t",
+                &mut cb,
+                vec![rec_b.clone()],
+                clock.as_ref(),
+                &mut timing_b
+            ),
         );
         ra.unwrap();
         rb.unwrap();
