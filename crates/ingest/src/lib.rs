@@ -252,6 +252,7 @@ impl Ingestor {
     /// later [`Self::commit_manifest`] can compare-and-swap against it. A new table
     /// yields `(empty, None)`.
     async fn load_manifest_versioned(&self) -> anyhow::Result<(Manifest, Option<UpdateVersion>)> {
+        let read_timer = self.phase_timer(IngestPhase::ManifestRead);
         match self.store.get(&self.manifest_path()).await {
             Ok(res) => {
                 let version = Some(UpdateVersion {
@@ -259,6 +260,8 @@ impl Ingestor {
                     version: res.meta.version.clone(),
                 });
                 let bytes = res.bytes().await.context("reading manifest")?;
+                drop(read_timer);
+                let _decode_timer = self.phase_timer(IngestPhase::ManifestDecode);
                 let m = serde_json::from_slice(&bytes).context("parsing manifest")?;
                 Ok((m, version))
             }
