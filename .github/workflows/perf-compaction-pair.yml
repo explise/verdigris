@@ -1,7 +1,7 @@
-name: Paired compaction lock diagnostic
+name: Paired trigram publication diagnostic at 40k
 on:
   push:
-    branches: [codex/perf-compaction-prepare]
+    branches: [codex/perf-trigram-put-attribution]
 permissions:
   contents: read
 jobs:
@@ -15,10 +15,27 @@ jobs:
           fetch-depth: 0
       - name: Build benchmark binaries
         run: |
-          docker build -f bench/Dockerfile.vdg -t verdigris-preload:local .
-          git restore --source=e6e0779d7b422cce3334ec251aae4cfc127324af -- crates/ingest/src/lib.rs crates/vdg/src/serve.rs
           docker build -f bench/Dockerfile.vdg -t verdigris-preload:control .
-          git restore -- crates/ingest/src/lib.rs crates/vdg/src/serve.rs
+          python3 - <<'PATCH_SOURCE'
+          from pathlib import Path
+          import re
+          path = Path("crates/ingest/src/lib.rs")
+          source = path.read_text()
+          for name, arg, ty in [
+              ("merge_trigrams", "add", "TrigramIndex"),
+              ("prune_trigrams", "manifest", "Manifest"),
+          ]:
+              start = source.index(f"    async fn {name}(&self, {arg}: &{ty})")
+              stop = source.index("\n    }", start) + len("\n    }")
+              source = (
+                  source[:start]
+                  + f"    async fn {name}(&self, _{arg}: &{ty}) -> anyhow::Result<()> {{ Ok(()) }}"
+                  + source[stop:]
+              )
+          path.write_text(source)
+          PATCH_SOURCE
+          docker build -f bench/Dockerfile.vdg -t verdigris-preload:local .
+          git restore -- crates/ingest/src/lib.rs
           cargo build --locked --release --manifest-path bench/loadgen/Cargo.toml
       - name: Verify preload isolation and restart recovery
         env:
@@ -28,29 +45,34 @@ jobs:
           VDG_BENCH_ALLOW_PRELOAD: '1'
           PROFILE_INGEST_PHASES: "1"
           VDG_BENCH_PRELOAD_ROWS: '12000000'
-          ROWS_PER_S: '10000'
+          ROWS_PER_S: '40000'
           DURATION_SECS: '120'
           OUT: ${{ runner.temp }}/verdigris-preload
         run: |
           export CORPUS_START_MS=$(date +%s%3N)
           root="$OUT"
           export LOADGEN="$PWD/bench/loadgen/target/release/verdigris-loadgen"
-          for arm in optimized-first control-first; do
+          for arm in control-first optimized-first; do
             export OUT="$root/$arm"
             image=verdigris-preload:local
             case "$arm" in
               control-*) image=verdigris-preload:control ;;
             esac
             VDG_IMAGE="$image" PRELOAD_COMPACT_MIB=0 bench/loadgen/run-sustained.sh
-            jq -e '.passed and .acked_rows == 1200000' "$OUT/recovery.json"
+            jq -e '.passed and .acked_rows > 0 and ([.unacknowledged_batches[] | length] | add) == 0' "$OUT/recovery.json"
             grep -Fx 'preloaded 12000000 rows' "$OUT/preload.log"
-            jq -e '[.visibility[] | select(.visible_ms != null)] | length > 0 and all(.[]; .ack_to_visible_ms >= 0 and .ack_to_visible_ms <= .visible_ms)' "$OUT/run.json"
+            if [[ "$arm" == control-* ]]; then
+              grep -E '^verdigris_ingest_phase_observations_total\{phase="trigram_put"\} [1-9][0-9]*$' "$OUT/phases-final.prom"
+            else
+              grep -Fx 'verdigris_ingest_phase_observations_total{phase="trigram_put"} 0' "$OUT/phases-final.prom"
+            fi
+            jq -e '[.visibility[] | select(.visible_ms != null)] | all(.[]; .ack_to_visible_ms >= 0 and .ack_to_visible_ms <= .visible_ms)' "$OUT/run.json"
             jq . "$OUT/preload-storage.json"
           done
           head -n 1 "$root/"*/preload-manifest.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: verdigris-compaction-pair
+          name: verdigris-trigram-put-attribution
           path: ${{ runner.temp }}/verdigris-preload
           retention-days: 7
