@@ -1,163 +1,123 @@
 ---
-description: Store logs as Parquet in your own S3 bucket, query them with SQL, and estimate scan costs before you run a query.
-hide:
-  - navigation
-  - toc
-  - footer
+title: Verdigris
+template: product.html
+description: Query your logs in S3 with SQL. Verdigris is an open-source log engine that stores Parquet in your bucket and estimates what a scan will cost.
 ---
 
-<div class="vdg-home" markdown>
+<section class="log-story" aria-label="Follow logs from ingestion to query results" markdown>
+<div class="story-visual" aria-hidden="true">
+<svg class="story-art" viewBox="0 0 640 500" focusable="false">
+<defs>
+<linearGradient id="metal" x2="1" y2="1" gradientUnits="objectBoundingBox"><stop stop-color="#435d55"/><stop offset=".5" stop-color="#213530"/><stop offset="1" stop-color="#132323"/></linearGradient>
+<linearGradient id="vessel"><stop stop-color="#26473e"/><stop offset=".4" stop-color="#588b73"/><stop offset=".65" stop-color="#396a56"/><stop offset="1" stop-color="#1f3933"/></linearGradient>
+<pattern id="dots" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".9" fill="#64837b" opacity=".42"/></pattern>
+<radialGradient id="ambient"><stop stop-color="#2b5847" stop-opacity=".5"/><stop offset="1" stop-color="#101818" stop-opacity="0"/></radialGradient>
+</defs>
+<rect width="640" height="500" fill="url(#dots)"/><ellipse cx="322" cy="244" rx="314" ry="237" fill="url(#ambient)"/>
+<g id="vessel-back" opacity="0"><ellipse cx="320" cy="344" rx="113" ry="29" fill="#102421" stroke="#93bfa1" stroke-width="2"/></g>
+<g class="parquet-object" opacity="0"><path d="M-61 -72 H32 L61 -43 V72 H-61Z" fill="url(#metal)" stroke="#aacdb8"/><path d="M32 -72 V-43 H61" fill="none" stroke="#aacdb8"/><text x="-46" y="-34">PARQUET</text><path d="M-45 -13H39 M-45 0H39 M-45 13H39 M-45 26H39" stroke="#74a68d" stroke-width="4"/><text x="-46" y="54">hot / 01</text></g>
+<g class="parquet-object" opacity="0"><path d="M-61 -72 H32 L61 -43 V72 H-61Z" fill="url(#metal)" stroke="#d4a887"/><path d="M32 -72 V-43 H61" fill="none" stroke="#d4a887"/><text x="-46" y="-34">PARQUET</text><path d="M-45 -13H39 M-45 0H39 M-45 13H39 M-45 26H39" stroke="#ad9177" stroke-width="4"/><text x="-46" y="54">warm / 01</text></g>
+<g id="vessel-front" opacity="0"><path d="M207 344 C224 379 416 379 433 344 L412 434 C393 467 247 467 228 434Z" fill="url(#vessel)" stroke="#8db59a" stroke-width="2"/><text x="320" y="407" text-anchor="middle">S3 BUCKET</text><text class="record-message" x="320" y="429" text-anchor="middle">2 Parquet files</text></g>
+<g id="result-frame" opacity="0"><rect x="54" y="128" width="532" height="236" rx="13" fill="#101d1c" stroke="#53806e"/><text x="80" y="165">QUERY RESULTS</text><text x="80" y="206" fill="#adeac2">WHERE level = 'ERROR'</text><path d="M55 225H585" stroke="#3c524c"/></g>
+<g class="log-record" data-x="42" data-y="74" data-level="ERROR" transform="translate(42 74)"><rect width="268" height="47" rx="7" fill="#162423" stroke="#4d6860"/><rect x="0" y="10" width="3" height="27" rx="1" fill="#f0bd92"/><text x="12" y="19" fill="#f0bd92">ERROR</text><text x="76" y="19">checkout</text><text class="record-message" x="12" y="36">Payment timeout</text></g>
+<g class="log-record" data-x="320" data-y="132" data-level="INFO" transform="translate(320 132)"><rect width="268" height="47" rx="7" fill="#162423" stroke="#4d6860"/><rect x="0" y="10" width="3" height="27" rx="1" fill="#a5edc6"/><text x="12" y="19" fill="#a5edc6">INFO</text><text x="76" y="19">gateway</text><text class="record-message" x="12" y="36">Request received</text></g>
+<g class="log-record" data-x="86" data-y="209" data-level="INFO" transform="translate(86 209)"><rect width="268" height="47" rx="7" fill="#162423" stroke="#4d6860"/><rect x="0" y="10" width="3" height="27" rx="1" fill="#a5edc6"/><text x="12" y="19" fill="#a5edc6">INFO</text><text x="76" y="19">worker</text><text class="record-message" x="12" y="36">Job processed</text></g>
+<g class="log-record" data-x="315" data-y="283" data-level="ERROR" transform="translate(315 283)"><rect width="268" height="47" rx="7" fill="#162423" stroke="#4d6860"/><rect x="0" y="10" width="3" height="27" rx="1" fill="#f0bd92"/><text x="12" y="19" fill="#f0bd92">ERROR</text><text x="76" y="19">checkout</text><text class="record-message" x="12" y="36">Auth expired</text></g>
+<g class="log-record" data-x="54" data-y="363" data-level="WARN" transform="translate(54 363)"><rect width="268" height="47" rx="7" fill="#162423" stroke="#4d6860"/><rect x="0" y="10" width="3" height="27" rx="1" fill="#a5edc6"/><text x="12" y="19" fill="#a5edc6">WARN</text><text x="76" y="19">gateway</text><text class="record-message" x="12" y="36">Retry scheduled</text></g>
+<g class="log-record" data-x="300" data-y="416" data-level="INFO" transform="translate(300 416)"><rect width="268" height="47" rx="7" fill="#162423" stroke="#4d6860"/><rect x="0" y="10" width="3" height="27" rx="1" fill="#a5edc6"/><text x="12" y="19" fill="#a5edc6">INFO</text><text x="76" y="19">worker</text><text class="record-message" x="12" y="36">Batch committed</text></g>
+</svg>
+</div>
+<div class="chapters" markdown>
+<div class="chapter" markdown>
+<p class="release"><i></i> Verdigris <span>Open-source log engine</span></p>
 
-<header class="vdg-intro" markdown>
+# Your logs,<br>from the source.
 
-# Verdigris documentation { #verdigris }
+A payment times out. A worker finishes its job. Follow these events from your services into S3, then find the checkout errors with SQL.
 
-Store logs as Parquet in your own S3 bucket and query them in place with SQL.
-Estimate what a scan will cost before you run it.
-
-<div class="vdg-intro__actions" markdown>
-
-[Quickstart :material-arrow-right:](getting-started.md){ .md-button .md-button--primary }
-[How Verdigris works](ARCHITECTURE.md){ .vdg-text-link }
+[Try it locally →](getting-started.md#evaluate-locally){ .primary }
+[Follow the logs ↓](#batch){ .secondary }
 
 </div>
-</header>
+<div class="chapter" id="batch" markdown>
 
-<div class="vdg-start" markdown>
+## Many events.<br>One batch at a time.
 
-<section class="vdg-start__guide" aria-labelledby="where-to-next" markdown>
+Verdigris groups incoming events by storage tier and writes compressed Parquet files. Here, checkout errors collect in the hot tier.
 
-## Get started { #where-to-next }
+</div>
+<div class="chapter" markdown>
 
-- :material-console: [Try it locally](getting-started.md#evaluate-locally)
-  Run the demo without an AWS account.
-- :material-kubernetes: [Install on EKS](install.md)
-  Connect your S3 bucket and configure IAM.
-- :material-upload-network: [Send logs](sending-logs.md)
-  Set up Vector, Fluent Bit, or OpenTelemetry.
+## Into your bucket.
 
+The writer puts the files in S3 and updates the manifest. Your bucket holds both the log data and the metadata the query planner reads.
+
+</div>
+<div class="chapter" markdown>
+
+## Back as rows.
+
+Filter for errors and DataFusion reads the selected files. The two checkout failures from the start appear together in the results.
+
+[Try the query example ↓](#explore){ .secondary }
+
+</div>
+</div>
 </section>
 
-<section class="vdg-start__example" aria-labelledby="query-example" markdown>
+<section class="lab" id="explore" aria-labelledby="lab-heading">
+<div class="lab-head"><div><small>Interactive example</small><h2 id="lab-heading">Trace a checkout error.</h2></div><button class="playback" hidden type="button">Pause walkthrough</button></div>
+<div class="instrument">
+<div class="toolbar"><strong>Query explorer</strong><span>Sample dataset</span></div>
+<div class="filters" hidden aria-label="Query scope"><button type="button" aria-pressed="true">All events</button><button type="button" aria-pressed="false">Checkout</button><button type="button" aria-pressed="false">Errors only</button></div>
+<div class="readout"><div><small>SQL</small><pre><code id="statement">SELECT * FROM logs</code></pre></div><div><small>Estimated scan</small><strong id="scan">96 MiB</strong></div></div>
+<div class="files" aria-label="Selected Parquet files"><span id="file-count">12 of 12 files</span><div class="file-map" aria-hidden="true"></div></div>
+<div class="events"><small>Matching events</small><div id="event-list"><p>Checkout, gateway, and worker events from the sample files.</p></div></div>
+</div>
+</section>
 
-## Query example
+<section class="workflow" aria-label="Storage and query workflow" markdown>
+<div markdown>
 
-Find the ten services that logged the most errors.
+## From collector to query
+
+Send events over HTTP or OTLP. Verdigris batches them into Parquet files in S3. Apache DataFusion reads the files selected for your query.
+
+[Connect a collector →](sending-logs.md)
+
+</div>
+<div class="query" markdown>
+<p>Find errors by service <span>SQL</span></p>
 
 ```sql
-SELECT service,
-       count(*) AS errors
+SELECT service, count(*) AS errors
 FROM logs
 WHERE level = 'ERROR'
 GROUP BY service
-ORDER BY errors DESC
-LIMIT 10;
+ORDER BY errors DESC;
 ```
 
-[Read the query guide :material-arrow-right:](querying.md){ .vdg-text-link }
-
+</div>
 </section>
 
+<section class="product-views" aria-label="Application screenshots" markdown>
+
+## Inside Verdigris
+
+<div class="screens">
+<figure><a href="assets/explorer-logs.webp"><img loading="lazy" width="1280" height="720" src="assets/explorer-logs.webp" alt="Enlarge the Logs explorer with sample query results and an activity histogram."></a><figcaption>Logs explorer</figcaption></figure>
+<figure><a href="assets/explorer-storage.webp"><img loading="lazy" width="1280" height="720" src="assets/explorer-storage.webp" alt="Enlarge the storage console showing sample hot, warm, and cold tiers."></a><figcaption>Storage tiers</figcaption></figure>
 </div>
+</section>
 
-<nav class="vdg-reference" aria-labelledby="reference" markdown>
+<section class="deploy" markdown>
+<div markdown>
 
-## Reference
+## Run Verdigris
 
-- [HTTP API](API.md)
-- [Configuration](configuration.md)
-- [Cost & tiering](cost.md)
-
-</nav>
-</div>
-
-<div class="vdg-home__notes" markdown>
-
-## Design constraints
-
-Two constraints shape every component. They are stated here as engineering
-positions, because most of the architecture falls out of them:
-
-1. **The operator's bucket is the source of truth.** Verdigris holds no data of
-   its own — the Parquet files and the manifest that catalogs them live in the
-   operator's account. Everything else (compaction, tiering, query, cost
-   accounting) must work against object storage semantics: immutable objects,
-   conditional puts, no filesystem.
-2. **Storage and query speed are priced independently.** Storage cost is bytes
-   in S3; query speed is provisioned compute. Log severity decides *placement*
-   (which tier a record lands in) and never *price* — a pricing model keyed on
-   severity can be gamed by relabeling, so the system refuses to build one.
-
-A third constraint is about how the system is built rather than what it does:
-**deterministic by construction**. The control plane is written sans-I/O, with
-every source of nondeterminism (clock, storage, randomness, scan execution)
-behind a seam, so large-scale behavior can be tested in simulation. See
-[Testing (DST)](dst-architecture.md) — including its honest account of which
-seams are finished and which are not.
-
-## Architecture at a glance
-
-Verdigris is written in Rust. A single `vdg` binary handles ingestion,
-compaction, tiering, and serving SQL queries through Apache DataFusion.
-
-![Verdigris architecture: pods on EKS send logs through Vector, Fluent Bit or an OpenTelemetry Collector into Verdigris ingest, which writes tiered Parquet to your own S3 bucket; the DataFusion query engine reads it in place and serves the API, web UI and Grafana.](assets/architecture.svg)
-
-The write path: records arrive over HTTP (NDJSON or OTLP/JSON), are routed to a
-tier by severity, batched, encoded as zstd Parquet with bloom filters on the
-lookup columns, content-addressed, and committed to a JSON manifest under
-optimistic compare-and-swap. The read path: the planner selects files from that
-manifest (tier → time window → per-file value stats → trigram sets), and
-DataFusion reads exactly the selected files — the same selection the cost
-estimator priced, by construction, because both call the same function.
-
-Storage tiers: <span class="tier hot">hot</span> <span class="tier warm">warm</span>
-<span class="tier cold">cold</span> — assigned at write time by severity, aged
-across S3 storage classes by lifecycle policy. Details in
-[Cost & tiering](cost.md).
-
-## The interesting problems
-
-The parts of the codebase most worth reading, with where to read about them:
-
-- **Deterministic simulation.** The control plane never touches the wall clock,
-  I/O, or entropy directly, which is what lets a fabricated 4-trillion-row
-  catalog be priced in a unit test and an 8-hour Glacier restore run in
-  microseconds of logical time. [Testing (DST)](dst-architecture.md) covers the
-  four seams — and which of them are real today versus still intentions.
-- **A cost model the simulator and the user share.** The pre-query estimator and
-  the simulation's billing meter call the same `core::cost` functions, so the
-  number shown before a scan and the number the simulated store bills cannot
-  drift apart. A test pins estimate == billed.
-- **Free-text pruning with zero false negatives.** Per-file character-trigram
-  presence sets over a 37-symbol alphabet — an exact 6,332-byte bitmap, not a
-  probabilistic filter. A file missing any trigram of a search term provably
-  contains no match; a property test brute-forces every substring of every
-  recorded message to hold that line. [Architecture](ARCHITECTURE.md) has the
-  details.
-- **A catalog on object storage.** Data files are content-addressed (writers can
-  never collide on a path) and the manifest commits by compare-and-swap against
-  its ETag, with retry on conflict. [ADR-0002](adr/0002-manifest-as-iceberg-standin.md)
-  is explicit about what this JSON stand-in does *not* give us and when real
-  Iceberg is the answer.
-- **Running small.** Compaction streams bins through the encoder instead of
-  materializing them (a 7× peak-memory reduction, measured), and query execution
-  is bounded twice — a spill-to-disk memory pool for operators, and a streaming
-  per-batch ceiling on result size, because a non-aggregating `SELECT *` never
-  asks the memory pool for anything.
-
-## Status
-
-Verdigris is **alpha**, built in the open as an engineering project — it is not
-a commercial product and is not trying to become one. The rule the project
-holds itself to: **claims must match code.** Where a capability is partial or
-modeled, the docs and the [FAQ](faq.md#whats-working-vs-early) say so, and the
-gaps are tracked as issues with their acceptance criteria written as tests. The
-[parity scorecard](https://github.com/explise/verdigris/issues/34) is the
-long-range map: what "credible at scale" means, capability by capability, each
-defined by the tests that would prove it.
-
-!!! quote "Why the name"
-    Verdigris is the green patina that forms on copper over time. Logs are the
-    layer your infrastructure accumulates as it runs.
+Start locally with sample logs, or connect your own bucket on EKS.
 
 </div>
+[Local quickstart →](getting-started.md#evaluate-locally){ .primary }
+[Install on EKS →](install.md){ .secondary }
+</section>

@@ -280,6 +280,7 @@ impl Ingestor {
     /// later [`Self::commit_manifest`] can compare-and-swap against it. A new table
     /// yields `(empty, None)`.
     async fn load_manifest_versioned(&self) -> anyhow::Result<(Manifest, Option<UpdateVersion>)> {
+        let read_timer = self.phase_timer(IngestPhase::ManifestRead);
         match self.store.get(&self.manifest_path()).await {
             Ok(res) => {
                 let version = Some(UpdateVersion {
@@ -287,6 +288,8 @@ impl Ingestor {
                     version: res.meta.version.clone(),
                 });
                 let bytes = res.bytes().await.context("reading manifest")?;
+                drop(read_timer);
+                let _decode_timer = self.phase_timer(IngestPhase::ManifestDecode);
                 let m = serde_json::from_slice(&bytes).context("parsing manifest")?;
                 Ok((m, version))
             }
@@ -306,7 +309,10 @@ impl Ingestor {
         manifest: &Manifest,
         base: Option<UpdateVersion>,
     ) -> anyhow::Result<CommitOutcome> {
-        let bytes = serde_json::to_vec_pretty(manifest).context("serializing manifest")?;
+        let bytes = {
+            let _timer = self.phase_timer(IngestPhase::ManifestSerialize);
+            serde_json::to_vec_pretty(manifest).context("serializing manifest")?
+        };
         if let Some(metrics) = &self.phase_metrics {
             metrics
                 .manifest_payload_bytes
@@ -320,11 +326,13 @@ impl Ingestor {
             mode,
             ..Default::default()
         };
-        match self
-            .store
-            .put_opts(&self.manifest_path(), bytes.clone().into(), opts)
-            .await
-        {
+        let put = {
+            let _timer = self.phase_timer(IngestPhase::ManifestPut);
+            self.store
+                .put_opts(&self.manifest_path(), bytes.clone().into(), opts)
+                .await
+        };
+        match put {
             Ok(_) => Ok(CommitOutcome::Committed),
             // Another writer got there first (Update precondition failed, or Create
             // found an existing object).
