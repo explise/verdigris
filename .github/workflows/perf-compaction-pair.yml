@@ -13,6 +13,13 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Verify the trace fixture before building
+        env:
+          VDG_TRACE_FIXTURE_ONLY: '1'
+          VDG_IMAGE: unused-preflight
+          LOADGEN: unused-preflight
+          OUT: ${{ runner.temp }}/verdigris-trace-preflight
+        run: bench/loadgen/run-sustained.sh
       - name: Build benchmark binaries
         run: |
           docker build -f bench/Dockerfile.vdg -t verdigris-preload:local .
