@@ -149,9 +149,9 @@ impl Ingestor {
     /// Load the trigram sidecar, or an empty one if it does not exist yet.
     ///
     /// Only queries carrying a text predicate need this; everything else reads
-    /// the manifest alone and never pays for it. A missing or unreadable sidecar
-    /// is not an error — it yields an empty index, which means "no text pruning",
-    /// the conservative direction.
+    /// the manifest alone and never pays for it. A missing or malformed sidecar
+    /// yields an empty index. Propagate storage errors so a publisher never
+    /// replaces an existing index it failed to read.
     pub async fn load_trigrams(&self) -> anyhow::Result<TrigramIndex> {
         match self.store.get(&self.trigrams_path()).await {
             Ok(res) => {
@@ -168,7 +168,10 @@ impl Ingestor {
     /// path everything else should take.
     pub async fn load_manifest_with_trigrams(&self) -> anyhow::Result<Manifest> {
         let mut m = self.load_manifest().await?;
-        m.hydrate_trigrams(&self.load_trigrams().await?);
+        match self.load_trigrams().await {
+            Ok(index) => m.hydrate_trigrams(&index),
+            Err(error) => tracing::debug!(%error, "optional trigram sidecar unavailable"),
+        }
         Ok(m)
     }
 
@@ -1128,6 +1131,37 @@ mod tests {
             predicted, merged,
             "pending estimate must equal files actually merged"
         );
+    }
+
+    #[tokio::test]
+    async fn text_planning_scans_committed_files_if_sidecar_read_fails() {
+        let clock = Arc::new(SimClock::default());
+        let store = Arc::new(verdigris_storage::SimObjectStore::new(clock.clone()));
+        let ing = Ingestor::new(store.clone(), "logs").with_clock(clock);
+        let files = ing
+            .ingest(
+                generate::generate(100, 0, 0),
+                &RoutingConfig::default(),
+                BatchPolicy::default(),
+            )
+            .await
+            .unwrap();
+
+        store.set_class(
+            &ing.trigrams_path(),
+            verdigris_core::model::StorageClass::GlacierFlexible,
+        );
+        assert!(
+            ing.load_trigrams().await.is_err(),
+            "publisher must see the read error"
+        );
+        let preds = [Predicate::message_contains("error")];
+        let manifest = ing.load_manifest_for(&preds).await.unwrap();
+        let selected = verdigris_core::estimate::select_files(&manifest, &Tier::ALL, None, &preds);
+        assert_eq!(selected.len(), files.len());
+        assert!(selected
+            .iter()
+            .all(|file| file.message_trigrams.is_none() && file.row_group_trigrams.is_none()));
     }
 
     #[tokio::test]
