@@ -4437,22 +4437,24 @@ mod tests {
         assert!(rec_a.id.ends_with("-0") && rec_b.id.ends_with("-0"));
         assert_ne!(rec_a.id, rec_b.id);
         let (mut ca, mut cb) = (None, None);
+        let mut timing_a = AuditBatchTiming::default();
+        let mut timing_b = AuditBatchTiming::default();
         let (ra, rb) = tokio::join!(
             commit_audit_batch(
                 &s,
                 "t",
                 &mut ca,
                 vec![rec_a.clone()],
-                &verdigris_core::clock::SimClock::new(0),
-                &mut AuditBatchTiming::default()
+                clock.as_ref(),
+                &mut timing_a
             ),
             commit_audit_batch(
                 &s,
                 "t",
                 &mut cb,
                 vec![rec_b.clone()],
-                &verdigris_core::clock::SimClock::new(0),
-                &mut AuditBatchTiming::default()
+                clock.as_ref(),
+                &mut timing_b
             ),
         );
         ra.unwrap();
