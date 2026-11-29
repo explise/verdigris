@@ -1,0 +1,101 @@
+name: Durable audit across replicas and restart
+
+on:
+  push:
+    branches: [codex/perf-audit-replica-smoke]
+
+permissions:
+  contents: read
+
+jobs:
+  s3-cas:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CAS_CONTAINER: vdg-cas-${{ github.run_id }}-${{ github.run_attempt }}
+      VERDIGRIS_S3_BUCKET: verdigris-test
+      VERDIGRIS_S3_ACCESS_KEY: minioadmin
+      VERDIGRIS_S3_SECRET_KEY: minioadmin
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Start and verify the pinned loopback fixture
+        run: |
+          docker run -d --rm --name "$CAS_CONTAINER" -p 127.0.0.1::9000 \
+            -e MINIO_ROOT_USER="$VERDIGRIS_S3_ACCESS_KEY" -e MINIO_ROOT_PASSWORD="$VERDIGRIS_S3_SECRET_KEY" \
+            cgr.dev/chainguard/minio@sha256:634c989a2f1029162fc2676c263caa181213b9410449968532f750a6fb77532d server /data
+          address=$(docker port "$CAS_CONTAINER" 9000/tcp)
+          endpoint="http://$address"
+          curl -fsS --max-time 2 --retry 20 --retry-all-errors "$endpoint/minio/health/ready"
+          docker run --rm --network host \
+            -e "MC_HOST_local=http://$VERDIGRIS_S3_ACCESS_KEY:$VERDIGRIS_S3_SECRET_KEY@$address" \
+            cgr.dev/chainguard/minio-client@sha256:36ac7ab6d181f259ab62defe0bb55ad1dbf89b152f0b8f49b1c63049374d812f \
+            mb --ignore-existing "local/$VERDIGRIS_S3_BUCKET"
+          printf 'VERDIGRIS_S3_ENDPOINT=%s\n' "$endpoint" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the serving binary
+        run: cargo build --locked --features serve -p vdg
+      - name: Verify immediate visibility across processes and after SIGKILL
+        run: |
+          config="$RUNNER_TEMP/verdigris-audit-smoke.toml"
+          sed -e "s|http://minio:9000|$VERDIGRIS_S3_ENDPOINT|" \
+              -e "s|bucket = \"verdigris\"|bucket = \"$VERDIGRIS_S3_BUCKET\"|" \
+              bench/config/loadtest.toml > "$config"
+          export VERDIGRIS_CONFIG="$config"
+          primary_pid=
+          peer_pid=
+          cleanup() {
+            for pid in "$primary_pid" "$peer_pid"; do
+              if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; fi
+            done
+          }
+          trap cleanup EXIT
+
+          start_server() {
+            target/debug/vdg serve --port "$1" --table logs --role "$2" > "$RUNNER_TEMP/audit-$1.log" 2>&1 &
+            STARTED_PID=$!
+            if ! curl --fail --silent --show-error --max-time 2 --retry 20 --retry-all-errors \
+              "http://127.0.0.1:$1/healthz"; then
+              cat "$RUNNER_TEMP/audit-$1.log"
+              return 1
+            fi
+          }
+          start_server 18080 all
+          primary_pid=$STARTED_PID
+          start_server 18081 query
+          peer_pid=$STARTED_PID
+          seed=$(jq -nc --argjson ts "$(date +%s%3N)" \
+            '{ts_millis:$ts,level:"error",service:"audit-smoke",message:"audit smoke row",trace_id:"audit-smoke-verified"}')
+          curl -fsS --max-time 10 -H 'Content-Type: application/json' -d "$seed" \
+            http://127.0.0.1:18080/v1/ingest >/dev/null
+
+          query_one="SELECT message FROM logs WHERE trace_id = 'audit-smoke-verified'"
+          query_two="$query_one AND service = 'audit-smoke'"
+          query() {
+            jq -nc --arg sql "$2" '{sql:$sql,histogram:false}' |
+              curl -fsS --max-time 15 -H 'Content-Type: application/json' -d @- \
+                "http://127.0.0.1:$1/v1/query" |
+              jq -e '.rows == [{message:"audit smoke row"}]' >/dev/null
+          }
+          audit_contains_once() {
+            curl -fsS --max-time 10 "http://127.0.0.1:$1/v1/audit/queries" |
+              jq -e --arg sql "$2" '[.[] | select(.sql == $sql)] | length == 1' >/dev/null
+          }
+          query 18080 "$query_one"
+          audit_contains_once 18081 "$query_one"
+          query 18081 "$query_two"
+          audit_contains_once 18080 "$query_two"
+
+          kill -KILL "$primary_pid" "$peer_pid"
+          wait "$primary_pid" "$peer_pid" || true
+          primary_pid=
+          peer_pid=
+          start_server 18081 query
+          peer_pid=$STARTED_PID
+          audit_contains_once 18081 "$query_one"
+          audit_contains_once 18081 "$query_two"
+          printf '%s\n' 'Both audit records were visible immediately from a peer and exactly once after restart.'
+      - name: Stop the fixture
+        if: always()
+        run: docker rm -f "$CAS_CONTAINER" >/dev/null || true
