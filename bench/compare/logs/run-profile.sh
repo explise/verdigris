@@ -114,9 +114,16 @@ if [[ -n "$pilot" ]]; then
 fi
 profile=(python3 -B bench/compare/logs/profile.py --seed-report "$OUT/seed.json")
 if [[ "${RECENT_CONTINUATION:-0}" == 1 ]]; then
+  docker run --rm --pull never --network "$net" \
+    -e MC_HOST_local=http://minioadmin:minioadmin@minio:9000 "$MC" \
+    cat local/verdigris/bench/_metadata/manifest.json > "$scratch/search-manifest.json"
+  jq -ec '[.files[] | {min_ts, max_ts, bytes, rows, tier, row_groups}] | select(length > 0)' \
+    "$scratch/search-manifest.json" > "$OUT/file-bounds.json"
+  timeout 5s docker logs --timestamps --tail 2000 "$vdg" > "$OUT/server-warnings-before-search.log" 2>&1 || true
   "${profile[@]}" --port "$port" --recent-continuation --iterations "$ITERATIONS" \
-    --warmup "$WARMUP" --out "$OUT/recent-continuation.json"
-  exit
+    --warmup "$WARMUP" --out "$OUT/recent-continuation.json" || search_status=$?
+  timeout 5s docker logs --timestamps --tail 2000 "$vdg" > "$OUT/server-warnings-after-search.log" 2>&1 || true
+  exit "${search_status:-0}"
 fi
 "${profile[@]}" --port "$port" --iterations "$ITERATIONS" --warmup "$WARMUP" \
   "${profile_args[@]}" --out "$OUT/warm.json"
