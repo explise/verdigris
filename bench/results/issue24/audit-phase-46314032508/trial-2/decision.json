@@ -1,0 +1,50 @@
+{
+  "rows": 20000000,
+  "additional_manifest_bytes": 14615,
+  "raw_quote": {
+    "coldRestore": true,
+    "costUsd": 0.007705661375075579,
+    "filesTotal": 7,
+    "filesTouched": 7,
+    "perTier": [
+      {
+        "costUsd": 0.0,
+        "gb": 0.021200831048190594,
+        "tier": "hot"
+      },
+      {
+        "costUsd": 0.006767078228294849,
+        "gb": 0.22556927427649498,
+        "tier": "warm"
+      },
+      {
+        "costUsd": 0.0009385831467807293,
+        "gb": 0.09385831467807293,
+        "tier": "cold"
+      }
+    ],
+    "restoreMs": 14400000,
+    "scanBytes": 365746981,
+    "scanGB": 0.3406284200027585,
+    "scanMs": 1744
+  },
+  "raw_p95_ms": {
+    "trace_hit": 19.83148,
+    "trace_miss": 5.31771,
+    "trace_cross_tier": 32.035416,
+    "recent_search": 113.176529,
+    "minute_aggregation": 388.803166
+  },
+  "summary_p95_ms": {
+    "trace_hit": 22.891233,
+    "trace_miss": 5.442395,
+    "trace_cross_tier": 31.003684,
+    "recent_search": 115.521749,
+    "minute_aggregation": 3.963143
+  },
+  "raw_ingest_rows_per_s": 294162.11330034205,
+  "summary_ingest_rows_per_s": 278054.33811448596,
+  "raw_compaction_s": 18.83487306500001,
+  "summary_compaction_s": 19.177071880000085,
+  "summary_meets_50ms_p95": true
+}

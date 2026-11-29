@@ -1,0 +1,78 @@
+{
+  "corpus": {
+    "rows": 20000000,
+    "raw_bytes": 5257136276,
+    "base_ts_ms": 1795764240000,
+    "window_ms": 3000000,
+    "trace_id": "0000000000989680",
+    "trace_ids": [
+      "0000000000000004",
+      "00000000001312d0",
+      "00000000002625a0",
+      "0000000000393870",
+      "00000000004c4b40",
+      "00000000005f5e10",
+      "00000000007270e0",
+      "00000000008583b0",
+      "0000000000989680",
+      "0000000000aba950",
+      "0000000000bebc20",
+      "0000000000d1cef0",
+      "0000000000e4e1c0",
+      "0000000000f7f490",
+      "00000000010b0760",
+      "00000000011e1a30"
+    ],
+    "cross_trace": "cross-tier-trace",
+    "missing_trace": "ffffffffffffffff"
+  },
+  "mode": "first_after_restart",
+  "queries": {
+    "recent_search": {
+      "query_index": 0,
+      "trace_id": null,
+      "elapsed_ms": 125.658072,
+      "rows": 200,
+      "audit_ms": 4,
+      "planned_files": 7,
+      "planned_bytes": 365746981,
+      "execution": null,
+      "minute_summary_bytes_upper_bound": null,
+      "profile": {
+        "object_reads": {
+          "gets": 18,
+          "heads": 1,
+          "range_batches": 36,
+          "ranges": 261,
+          "read_max_concurrent": 2,
+          "read_wait_critical_us": 53898,
+          "read_wait_max_us": 3013,
+          "read_wait_sum_us": 60840,
+          "result_bytes": 9556305
+        },
+        "pages_pruned": 0,
+        "parquet_bytes": 5362001,
+        "phases_us": {
+          "admission": 135,
+          "audit_prepare": 7,
+          "audit_wait": 4685,
+          "collect_metrics": 27,
+          "encode_response": 297,
+          "encode_rows": 537,
+          "execute": 112748,
+          "histogram": 4,
+          "logical_plan": 353,
+          "manifest": 979,
+          "physical_plan": 1108,
+          "scan_plan": 5,
+          "session_setup": 224,
+          "table_setup": 2052
+        },
+        "physical_plan": null,
+        "row_groups_pruned": 146,
+        "total_us": 123161
+      }
+    }
+  },
+  "validated_exact_results": true
+}

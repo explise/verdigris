@@ -1,0 +1,8 @@
+source_commit=fff3a849eedd593905ef09a6738e558a520598d8
+source_dirty_paths=0
+verdigris_image=sha256:b30636464c0158f0debe433bf7cadf936af7921ad07e8dd940da7344e9fd9031
+minio_image=sha256:a31b5d900fa9a6704040f7a6dadd9330383bab28aef8d9ae8be576c98d6ef3b8
+cpu=x86_64 host_threads=4 MemTotal: 16078396 kB
+kernel=7.0.0-1018-aws budget=2cpu/3GiB per service
+rows=20000000 batch_rows=50000 iterations=100 warmup=10 audit=durable-before-response
+corpus_ts_ms=1795764240000

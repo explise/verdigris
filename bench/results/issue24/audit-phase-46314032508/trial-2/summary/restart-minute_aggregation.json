@@ -1,0 +1,72 @@
+{
+  "corpus": {
+    "rows": 20000000,
+    "raw_bytes": 5257136276,
+    "base_ts_ms": 1795764240000,
+    "window_ms": 3000000,
+    "trace_id": "0000000000989680",
+    "trace_ids": [
+      "0000000000000004",
+      "00000000001312d0",
+      "00000000002625a0",
+      "0000000000393870",
+      "00000000004c4b40",
+      "00000000005f5e10",
+      "00000000007270e0",
+      "00000000008583b0",
+      "0000000000989680",
+      "0000000000aba950",
+      "0000000000bebc20",
+      "0000000000d1cef0",
+      "0000000000e4e1c0",
+      "0000000000f7f490",
+      "00000000010b0760",
+      "00000000011e1a30"
+    ],
+    "cross_trace": "cross-tier-trace",
+    "missing_trace": "ffffffffffffffff"
+  },
+  "mode": "first_after_restart",
+  "queries": {
+    "minute_aggregation": {
+      "query_index": 0,
+      "trace_id": null,
+      "elapsed_ms": 7.366048,
+      "rows": 50,
+      "audit_ms": 3,
+      "planned_files": 7,
+      "planned_bytes": 365746981,
+      "execution": "minute_summary",
+      "minute_summary_bytes_upper_bound": 16281,
+      "profile": {
+        "object_reads": {
+          "gets": 0,
+          "heads": 0,
+          "range_batches": 0,
+          "ranges": 0,
+          "read_max_concurrent": 0,
+          "read_wait_critical_us": 0,
+          "read_wait_max_us": 0,
+          "read_wait_sum_us": 0,
+          "result_bytes": 0
+        },
+        "pages_pruned": 0,
+        "parquet_bytes": 0,
+        "phases_us": {
+          "admission": 143,
+          "audit_prepare": 6,
+          "audit_wait": 3755,
+          "encode_response": 52,
+          "execute": 130,
+          "histogram": 1,
+          "manifest": 1026,
+          "scan_plan": 5
+        },
+        "physical_plan": null,
+        "row_groups_pruned": 0,
+        "total_us": 5118
+      }
+    }
+  },
+  "validated_exact_results": true
+}

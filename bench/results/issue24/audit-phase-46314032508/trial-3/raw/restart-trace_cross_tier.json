@@ -1,0 +1,78 @@
+{
+  "corpus": {
+    "rows": 20000000,
+    "raw_bytes": 5257136276,
+    "base_ts_ms": 1795764240000,
+    "window_ms": 3000000,
+    "trace_id": "0000000000989680",
+    "trace_ids": [
+      "0000000000000004",
+      "00000000001312d0",
+      "00000000002625a0",
+      "0000000000393870",
+      "00000000004c4b40",
+      "00000000005f5e10",
+      "00000000007270e0",
+      "00000000008583b0",
+      "0000000000989680",
+      "0000000000aba950",
+      "0000000000bebc20",
+      "0000000000d1cef0",
+      "0000000000e4e1c0",
+      "0000000000f7f490",
+      "00000000010b0760",
+      "00000000011e1a30"
+    ],
+    "cross_trace": "cross-tier-trace",
+    "missing_trace": "ffffffffffffffff"
+  },
+  "mode": "first_after_restart",
+  "queries": {
+    "trace_cross_tier": {
+      "query_index": 0,
+      "trace_id": "cross-tier-trace",
+      "elapsed_ms": 34.248832,
+      "rows": 3,
+      "audit_ms": 3,
+      "planned_files": 7,
+      "planned_bytes": 365746981,
+      "execution": null,
+      "minute_summary_bytes_upper_bound": null,
+      "profile": {
+        "object_reads": {
+          "gets": 3,
+          "heads": 1,
+          "range_batches": 17,
+          "ranges": 53,
+          "read_max_concurrent": 2,
+          "read_wait_critical_us": 16501,
+          "read_wait_max_us": 2880,
+          "read_wait_sum_us": 24715,
+          "result_bytes": 5835229
+        },
+        "pages_pruned": 18,
+        "parquet_bytes": 1640925,
+        "phases_us": {
+          "admission": 145,
+          "audit_prepare": 8,
+          "audit_wait": 3426,
+          "collect_metrics": 26,
+          "encode_response": 32,
+          "encode_rows": 243,
+          "execute": 23488,
+          "histogram": 334,
+          "logical_plan": 305,
+          "manifest": 922,
+          "physical_plan": 1045,
+          "scan_plan": 16,
+          "session_setup": 213,
+          "table_setup": 1880
+        },
+        "physical_plan": null,
+        "row_groups_pruned": 152,
+        "total_us": 32083
+      }
+    }
+  },
+  "validated_exact_results": true
+}

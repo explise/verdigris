@@ -1,0 +1,78 @@
+{
+  "corpus": {
+    "rows": 20000000,
+    "raw_bytes": 5257136276,
+    "base_ts_ms": 1795764240000,
+    "window_ms": 3000000,
+    "trace_id": "0000000000989680",
+    "trace_ids": [
+      "0000000000000004",
+      "00000000001312d0",
+      "00000000002625a0",
+      "0000000000393870",
+      "00000000004c4b40",
+      "00000000005f5e10",
+      "00000000007270e0",
+      "00000000008583b0",
+      "0000000000989680",
+      "0000000000aba950",
+      "0000000000bebc20",
+      "0000000000d1cef0",
+      "0000000000e4e1c0",
+      "0000000000f7f490",
+      "00000000010b0760",
+      "00000000011e1a30"
+    ],
+    "cross_trace": "cross-tier-trace",
+    "missing_trace": "ffffffffffffffff"
+  },
+  "mode": "first_after_restart",
+  "queries": {
+    "minute_aggregation": {
+      "query_index": 0,
+      "trace_id": null,
+      "elapsed_ms": 386.167184,
+      "rows": 50,
+      "audit_ms": 3,
+      "planned_files": 7,
+      "planned_bytes": 365746981,
+      "execution": null,
+      "minute_summary_bytes_upper_bound": null,
+      "profile": {
+        "object_reads": {
+          "gets": 0,
+          "heads": 1,
+          "range_batches": 163,
+          "ranges": 318,
+          "read_max_concurrent": 2,
+          "read_wait_critical_us": 144301,
+          "read_wait_max_us": 4394,
+          "read_wait_sum_us": 222092,
+          "result_bytes": 42418120
+        },
+        "pages_pruned": 0,
+        "parquet_bytes": 38223816,
+        "phases_us": {
+          "admission": 162,
+          "audit_prepare": 7,
+          "audit_wait": 3588,
+          "collect_metrics": 35,
+          "encode_response": 50,
+          "encode_rows": 242,
+          "execute": 374601,
+          "histogram": 5,
+          "logical_plan": 594,
+          "manifest": 939,
+          "physical_plan": 1321,
+          "scan_plan": 6,
+          "session_setup": 224,
+          "table_setup": 1880
+        },
+        "physical_plan": null,
+        "row_groups_pruned": 0,
+        "total_us": 383654
+      }
+    }
+  },
+  "validated_exact_results": true
+}

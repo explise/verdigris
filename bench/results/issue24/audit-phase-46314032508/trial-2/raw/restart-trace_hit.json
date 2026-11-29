@@ -1,0 +1,78 @@
+{
+  "corpus": {
+    "rows": 20000000,
+    "raw_bytes": 5257136276,
+    "base_ts_ms": 1795764240000,
+    "window_ms": 3000000,
+    "trace_id": "0000000000989680",
+    "trace_ids": [
+      "0000000000000004",
+      "00000000001312d0",
+      "00000000002625a0",
+      "0000000000393870",
+      "00000000004c4b40",
+      "00000000005f5e10",
+      "00000000007270e0",
+      "00000000008583b0",
+      "0000000000989680",
+      "0000000000aba950",
+      "0000000000bebc20",
+      "0000000000d1cef0",
+      "0000000000e4e1c0",
+      "0000000000f7f490",
+      "00000000010b0760",
+      "00000000011e1a30"
+    ],
+    "cross_trace": "cross-tier-trace",
+    "missing_trace": "ffffffffffffffff"
+  },
+  "mode": "first_after_restart",
+  "queries": {
+    "trace_hit": {
+      "query_index": 0,
+      "trace_id": "0000000000000004",
+      "elapsed_ms": 23.463397,
+      "rows": 1,
+      "audit_ms": 3,
+      "planned_files": 7,
+      "planned_bytes": 365746981,
+      "execution": null,
+      "minute_summary_bytes_upper_bound": null,
+      "profile": {
+        "object_reads": {
+          "gets": 1,
+          "heads": 1,
+          "range_batches": 11,
+          "ranges": 23,
+          "read_max_concurrent": 2,
+          "read_wait_critical_us": 10649,
+          "read_wait_max_us": 2233,
+          "read_wait_sum_us": 16392,
+          "result_bytes": 4685069
+        },
+        "pages_pruned": 6,
+        "parquet_bytes": 490765,
+        "phases_us": {
+          "admission": 129,
+          "audit_prepare": 7,
+          "audit_wait": 3629,
+          "collect_metrics": 26,
+          "encode_response": 32,
+          "encode_rows": 215,
+          "execute": 12372,
+          "histogram": 68,
+          "logical_plan": 318,
+          "manifest": 930,
+          "physical_plan": 1051,
+          "scan_plan": 17,
+          "session_setup": 230,
+          "table_setup": 2082
+        },
+        "physical_plan": null,
+        "row_groups_pruned": 154,
+        "total_us": 21106
+      }
+    }
+  },
+  "validated_exact_results": true
+}
