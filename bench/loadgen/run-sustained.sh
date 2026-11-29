@@ -83,7 +83,7 @@ while (start := stream.find("{", offset)) >= 0:
     operation = record.get("api") or record.get("funcname") or ""
     duration = record.get("duration")
     path = record.get("path")
-    if operation.endswith("PutObject") and isinstance(path, str) and type(duration) is int:
+    if operation.rsplit(".", 1)[-1] in ("PutObject", "PutObject-fm") and isinstance(path, str) and type(duration) is int:
         print(json.dumps({k: record.get(k) for k in ("time", "path", "duration", "statusCode")}))
 '
 }
@@ -94,15 +94,20 @@ docker run -d --name "$nonce-trace" --network "$net" --log-opt max-size=8m --log
   --json admin trace local >/dev/null
 # Prove the pinned client is receiving the PUT stream before starting timed load.
 for attempt in {1..10}; do
-  printf 'trace fixture preflight\n' | mc_run pipe local/verdigris/_trace_probe >/dev/null
+  printf 'trace fixture preflight\n' > "$out/_trace_probe"
+  docker run --rm --network "$net" \
+    --mount "type=bind,src=$out/_trace_probe,dst=/trace-probe,readonly" \
+    -e MC_HOST_local=http://minioadmin:minioadmin@minio:9000 "$mc" \
+    cp /trace-probe local/verdigris/_trace_probe >/dev/null
   if docker logs "$nonce-trace" 2>&1 | project_put_trace | grep -F _trace_probe >/dev/null; then break; fi
   if [[ "$attempt" == 10 ]]; then
     echo 'No MinIO trace event arrived for the fixture PUT.' >&2
     docker inspect --format '{{.State.Status}} exit={{.State.ExitCode}}' "$nonce-trace" >&2
-    docker logs --tail 5 "$nonce-trace" >&2; exit 1; fi
+    docker logs --tail 30 "$nonce-trace" 2>&1 | grep -E '"(api|path|duration|statusCode)"' >&2 || true; exit 1; fi
   sleep 1
 done
 mc_run rm local/verdigris/_trace_probe >/dev/null
+rm -f "$out/_trace_probe"
 }
 if [[ ${VDG_TRACE_FIXTURE_ONLY:-0} == 1 ]]; then
   start_put_trace
