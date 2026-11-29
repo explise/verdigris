@@ -4084,7 +4084,7 @@ mod tests {
         st.dashboard_cache = Some(Arc::new(DashboardCache::default()));
         let ingestor = verdigris_ingest::Ingestor::new(store, st.table.as_str());
         let before = verdigris_ingest::generate::generate(20, 0, 0);
-        ingest_write_then_commit(&st, &ingestor, before)
+        ingest_write_then_commit(&st, before)
             .await
             .unwrap_or_else(|e| panic!("{}", e.message));
 
@@ -4102,7 +4102,7 @@ mod tests {
         assert_eq!(first["ingestRate"], hit["ingestRate"]);
 
         let after = verdigris_ingest::generate::generate(20, 1, 0);
-        ingest_write_then_commit(&st, &ingestor, after)
+        ingest_write_then_commit(&st, after)
             .await
             .unwrap_or_else(|e| panic!("{}", e.message));
         let fresh = metrics(&st).await;
