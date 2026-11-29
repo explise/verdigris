@@ -133,6 +133,33 @@ fi
   --duration-secs "${DURATION_SECS:-600}" --batch-rows "${BATCH_ROWS:-10000}" \
   --concurrency "${LOADGEN_CONCURRENCY:-16}" --out "$out/run.json" > "$out/loadgen.log" 2>&1 &
 load_pid=$!
+vdg_pid=$(docker inspect --format '{{.State.Pid}}' "$vdg")
+minio_pid=$(docker inspect --format '{{.State.Pid}}' "$minio")
+(
+  vdg_cgroup=$(sed -n 's/^0:://p' "/proc/$vdg_pid/cgroup")
+  minio_cgroup=$(sed -n 's/^0:://p' "/proc/$minio_pid/cgroup")
+  while kill -0 "$load_pid" 2>/dev/null; do
+    printf 'sample %s\n' "$(date +%s%3N)"
+    for name in vdg minio; do
+      case "$name" in
+        vdg) container_cgroup="$vdg_cgroup" ;;
+        minio) container_cgroup="$minio_cgroup" ;;
+      esac
+      if [[ -n "$container_cgroup" ]]; then
+        for stat in cpu.stat io.stat io.pressure; do
+          file="/sys/fs/cgroup${container_cgroup}/$stat"
+          if [[ -r "$file" ]]; then sed "s/^/$name $stat /" "$file"; fi
+        done
+      fi
+    done
+    for stat in cpu io; do
+      file="/proc/pressure/$stat"
+      if [[ -r "$file" ]]; then sed "s/^/host $stat /" "$file"; fi
+    done
+    sleep 1
+  done
+) > "$out/pressure.txt" &
+pressure_pid=$!
 while kill -0 "$load_pid" 2>/dev/null; do
   if [[ "${PROFILE_INGEST_PHASES:-0}" == 1 ]]; then
     capture_phases "$(date -u +%s)" || true
@@ -143,6 +170,7 @@ while kill -0 "$load_pid" 2>/dev/null; do
   sleep 10
 done
 wait "$load_pid"
+wait "$pressure_pid"
 if [[ "${PROFILE_INGEST_PHASES:-0}" == 1 ]]; then
   capture_phases final
   grep -qE '^verdigris_ingest_phase_observations_total\{phase="manifest_cas"\} [1-9][0-9]*$' "$out/phases-final.prom"
