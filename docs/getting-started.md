@@ -90,10 +90,15 @@ pulls in DataFusion, ~1.5 min):
 
 ```bash
 cargo run -p vdg --features serve -- serve --table logs      # server + UI on :8080
-cargo run -- ingest --table logs --follow                    # stream synthetic logs
+cargo run -p vdg -- ingest --table logs --follow             # stream synthetic logs
 ```
 
-These are for evaluation only — production is the S3 path above.
+To use the current Logs explorer from a checkout, run `npm --prefix web ci`
+and `npm --prefix web run build`, then start the server with
+`cargo run -p vdg --features serve -- serve --table logs --frontend web/dist`.
+Open [localhost:8080](http://localhost:8080) after starting the sample ingest.
+
+For an S3 deployment, follow the cluster setup above.
 
 ## Where to next
 

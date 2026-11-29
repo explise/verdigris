@@ -43,7 +43,8 @@ Outputs land in `bench/results/`:
 
 ## What the stack is
 
-`bench/docker-compose.yml` brings up MinIO (pinned by tag) and exactly **one**
+`bench/docker-compose.yml` brings up MinIO (Chainguard's digest-pinned rebuild;
+the original `minio/minio` repos were withdrawn — issue #57) and exactly **one**
 Verdigris ingest node. One is not a simplification: per ADR-0003 the ingest role is
 the single manifest writer, so a second replica would not double throughput — it
 would produce manifest CAS conflicts. That contention is measured by ramping load
@@ -171,3 +172,20 @@ load generator.
 
 The defaults are unchanged; `Config::default()` still reproduces
 `BatchPolicy::default()` exactly, pinned by a test.
+
+
+## Published reference measurements
+
+These results use synthetic fixtures. Read each report for its resource allocation,
+sampling window, and validation steps.
+
+| Workload | Observed result | Evidence |
+| --- | --- | --- |
+| Two-minute ingest screen | 40,000 rows/s. All 4.8M acknowledged rows recovered after restart. | [Hosted replay](https://github.com/explise/verdigris/issues/21#issuecomment-7263286600) |
+| Ten-minute ingest with compaction running | 29,883 durably acknowledged rows/s in the load window. | [Compaction-window control](https://github.com/explise/verdigris/blob/main/bench/results/issue21/compaction-window/README.md) |
+| Retained storage for 20M logs | 367.68–368.01 MB of bucket data. Total disk usage ranged from about 376 MB to 2.28 GB and included MinIO's deletion backlog. | [Matched 20M comparison](https://github.com/explise/verdigris/blob/main/bench/results/issue63/matched-20m/README.md) |
+| Opt-in exact minute summary at 20M | Two paired replays measured 3.93–3.96 ms warm p95 with summaries enabled and 381.45–388.80 ms with raw scans. | [Summary replay and trade-offs](https://github.com/explise/verdigris/pull/93) |
+
+The two-minute ingest run is a diagnostic. The separate sustained-ingest
+acceptance gate remains open. The summary results cover the [supported exact
+minute query](querying.md#exact-minute-summaries), which is default-off.

@@ -121,6 +121,24 @@ each query keeps its own execution memory pool; set it to `0` to disable
 cross-request reuse. The object-store client is also built once per process rather
 than per request.
 
+### Minute summaries
+
+Enable the two settings on the processes that write and query the table:
+
+```toml
+[ingest]
+minute_summaries = true
+
+[query]
+minute_summaries = true
+```
+
+Both default to `false`. The ingest setting adds bounded summary metadata when
+Verdigris writes or compacts Parquet files. Existing files can remain without
+summaries until rewritten. The query setting enables the [exact minute query
+fast path](querying.md#exact-minute-summaries) where every selected file has valid
+coverage. On split deployments, configure the writer and query replicas separately.
+
 ## Routing (`[routing]`)
 
 Severity → tier placement, decided at write time. **Severity decides placement, never
@@ -147,8 +165,9 @@ warm_to_cold_days = 30
 expire_days       = 400
 ```
 
-These move data hot → warm → cold across colder storage classes as it ages, then expire it.
-See [Cost & tiering](cost.md#the-lifecycle-policy).
+These are applied as per-tier lifecycle rules after write-time routing sets the initial
+storage class; metadata prefixes are excluded. They move data through colder classes as it
+ages, then expire it. See [Cost & tiering](cost.md#the-lifecycle-policy).
 
 ## Authentication (`[auth]`)
 

@@ -185,8 +185,14 @@ same per-process write lock as `/v1/ingest`. Response:
 
 1. Each record is **routed by severity** to a tier prefix (`<table>/{hot,warm,cold}/`).
 2. Records are batched and encoded as zstd-compressed Parquet.
-3. Data files are content-addressed and appended to the table manifest via an optimistic
-   compare-and-swap commit — so concurrent writers to one table never corrupt or lose data.
+3. Verdigris writes content-addressed files, then publishes them in the table
+   manifest with a conditional commit. A successful response follows that commit,
+   and queries discover the files through the manifest.
+
+A request above `ingest.max_body_bytes` receives HTTP 413. When the server has
+`ingest.max_inflight` requests in progress, new requests receive HTTP 429.
+Configure your collector to back off on 429 and split batches that exceed the
+body limit.
 
 Streaming ingest naturally produces many small Parquet files; a background compaction step
 merges them into larger files. See [Cost & tiering](cost.md#compaction).

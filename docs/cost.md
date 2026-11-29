@@ -14,14 +14,17 @@ touches cold data — and Verdigris shows you that last number *before* you run 
 
 ## The three tiers
 
-Severity routes a log to a tier at write time; an S3 lifecycle policy then ages data across
-storage classes. Defaults:
+Severity routes a log to a tier at write time and sets an initial S3 storage class on the
+PUT (`STANDARD` for hot/cold, `GLACIER_IR` for warm); per-prefix lifecycle rules then age
+data within the tier. Cold starts Standard and moves to Glacier after 30 days. Metadata
+stays Standard.
+Defaults:
 
 | Tier | Storage class | Default routing | Retrieval |
 |---|---|---|---|
 | <span class="tier hot">hot</span> | S3 Standard | ERROR | queried in place, no retrieval charge |
 | <span class="tier warm">warm</span> | Glacier Instant Retrieval | WARN, INFO | pay per GET |
-| <span class="tier cold">cold</span> | Glacier Flexible Retrieval | DEBUG | cheapest queryable; minutes-to-hours restore |
+| <span class="tier cold">cold</span> | Glacier Flexible Retrieval after 30 d (Standard at write) | DEBUG | cheapest queryable; minutes-to-hours restore |
 
 Routing is configurable (`[routing]` — see [Configuration](configuration.md#routing-routing)).
 The severity → tier mapping decides *placement only*; it never changes what a byte costs.
@@ -87,11 +90,12 @@ Request:
 - `scanMs` is the modeled scan time at the provisioned throughput
   (`query.cores × query.modeledMibpsPerCore`) — the compute dial.
 
-!!! note "Estimate fidelity today"
-    Pruning is by the query's time window plus coarse per-file min/max stats. Compacted
-    (wide) files can't be time-pruned finely, so `scanBytes` is an upper bound per file.
-    Finer predicate / row-group pruning is on the roadmap. The estimate is deliberately
-    conservative — it won't *under*-quote a scan.
+!!! note "What the estimate covers"
+    The estimate uses the same file plan as execution, including supported tier,
+    time, and predicate pruning. `scanBytes` reports selected file bytes.
+    Execution can skip row groups within those files. The opt-in
+    [minute-summary path](querying.md#exact-minute-summaries) keeps the raw
+    file scope in the quote so the Parquet fallback has the same budget.
 
 ## Compaction
 
@@ -118,7 +122,9 @@ generation, so the UI's Storage page reflects actual state.
 
 Age-based transitions move data to colder, cheaper classes over time, then expire it.
 Defaults: hot → warm after **3 days**, warm → cold after **30 days**, expire after **400
-days** (all configurable via `[lifecycle]`). `vdg lifecycle` renders these into an AWS
+days** (all configurable via `[lifecycle]`). The generated policy has one rule per data
+prefix; `{table}/_metadata/` is excluded so the manifest and trigram sidecars remain
+Standard and readable. `vdg lifecycle` renders these rules into an AWS
 `PutBucketLifecycleConfiguration` policy; on EKS the chart applies it automatically. See
 [Install → S3 lifecycle policy](install.md#s3-lifecycle-policy-auto-applied).
 
