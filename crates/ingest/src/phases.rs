@@ -16,13 +16,15 @@ pub enum IngestPhase {
     ManifestLoad,
     ManifestRead,
     ManifestDecode,
+    ManifestSerialize,
+    ManifestPut,
     ManifestCas,
     CompactLockWait,
     CompactPass,
 }
 
 impl IngestPhase {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::Parse,
         Self::Encode,
         Self::ObjectPut,
@@ -35,6 +37,8 @@ impl IngestPhase {
         Self::ManifestLoad,
         Self::ManifestRead,
         Self::ManifestDecode,
+        Self::ManifestSerialize,
+        Self::ManifestPut,
         Self::ManifestCas,
         Self::CompactLockWait,
         Self::CompactPass,
@@ -54,6 +58,8 @@ impl IngestPhase {
             Self::ManifestLoad => "manifest_load",
             Self::ManifestRead => "manifest_read",
             Self::ManifestDecode => "manifest_decode",
+            Self::ManifestSerialize => "manifest_serialize",
+            Self::ManifestPut => "manifest_put",
             Self::ManifestCas => "manifest_cas",
             Self::CompactLockWait => "compact_lock_wait",
             Self::CompactPass => "compact_pass",

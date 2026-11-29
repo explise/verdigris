@@ -281,7 +281,10 @@ impl Ingestor {
         manifest: &Manifest,
         base: Option<UpdateVersion>,
     ) -> anyhow::Result<CommitOutcome> {
-        let bytes = serde_json::to_vec_pretty(manifest).context("serializing manifest")?;
+        let bytes = {
+            let _timer = self.phase_timer(IngestPhase::ManifestSerialize);
+            serde_json::to_vec_pretty(manifest).context("serializing manifest")?
+        };
         if let Some(metrics) = &self.phase_metrics {
             metrics
                 .manifest_payload_bytes
@@ -295,11 +298,13 @@ impl Ingestor {
             mode,
             ..Default::default()
         };
-        match self
-            .store
-            .put_opts(&self.manifest_path(), bytes.clone().into(), opts)
-            .await
-        {
+        let put = {
+            let _timer = self.phase_timer(IngestPhase::ManifestPut);
+            self.store
+                .put_opts(&self.manifest_path(), bytes.clone().into(), opts)
+                .await
+        };
+        match put {
             Ok(_) => Ok(CommitOutcome::Committed),
             // Another writer got there first (Update precondition failed, or Create
             // found an existing object).
