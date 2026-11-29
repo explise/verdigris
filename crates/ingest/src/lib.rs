@@ -83,6 +83,7 @@ pub struct Ingestor {
     /// reads wall time directly from this crate.
     clock: Arc<dyn Clock>,
     phase_metrics: Option<Arc<IngestPhaseMetrics>>,
+    defer_trigrams: bool,
     /// Grace period between retiring a compacted-away file and deleting it.
     retired_grace_ms: u64,
     #[cfg(test)]
@@ -96,6 +97,7 @@ impl Ingestor {
             table: table.into(),
             clock: Arc::new(SimClock::default()),
             phase_metrics: None,
+            defer_trigrams: false,
             retired_grace_ms: DEFAULT_RETIRED_GRACE_MS,
             #[cfg(test)]
             before_compaction_commit: std::sync::Mutex::new(None),
@@ -110,6 +112,13 @@ impl Ingestor {
 
     pub fn with_phase_metrics(mut self, metrics: Arc<IngestPhaseMetrics>) -> Self {
         self.phase_metrics = Some(metrics);
+        self
+    }
+
+    /// Leave trigram publication to a separate, serialized publisher.
+    /// Durable data and manifest commits are independent of sidecar coverage.
+    pub fn with_deferred_trigrams(mut self) -> Self {
+        self.defer_trigrams = true;
         self
     }
 
@@ -140,9 +149,9 @@ impl Ingestor {
     /// Load the trigram sidecar, or an empty one if it does not exist yet.
     ///
     /// Only queries carrying a text predicate need this; everything else reads
-    /// the manifest alone and never pays for it. A missing or unreadable sidecar
-    /// is not an error — it yields an empty index, which means "no text pruning",
-    /// the conservative direction.
+    /// the manifest alone and never pays for it. A missing or malformed sidecar
+    /// yields an empty index. Propagate storage errors so a publisher never
+    /// replaces an existing index it failed to read.
     pub async fn load_trigrams(&self) -> anyhow::Result<TrigramIndex> {
         match self.store.get(&self.trigrams_path()).await {
             Ok(res) => {
@@ -159,7 +168,10 @@ impl Ingestor {
     /// path everything else should take.
     pub async fn load_manifest_with_trigrams(&self) -> anyhow::Result<Manifest> {
         let mut m = self.load_manifest().await?;
-        m.hydrate_trigrams(&self.load_trigrams().await?);
+        match self.load_trigrams().await {
+            Ok(index) => m.hydrate_trigrams(&index),
+            Err(error) => tracing::debug!(%error, "optional trigram sidecar unavailable"),
+        }
         Ok(m)
     }
 
@@ -240,6 +252,39 @@ impl Ingestor {
             .put(&self.trigrams_path(), bytes.into())
             .await
             .context("writing trigram sidecar")?;
+        Ok(())
+    }
+
+    /// Publish optional pruning data for committed immutable files and trim
+    /// stale paths. Callers serialize jobs for the same table independently
+    /// of the ingest lock. A concurrent manifest change can only affect
+    /// pruning coverage, because each retained key identifies immutable data.
+    pub async fn publish_deferred_trigrams(
+        &self,
+        mut incoming: TrigramIndex,
+    ) -> anyhow::Result<()> {
+        let mut manifest = self.load_manifest().await?;
+        manifest.files.retain(DataFile::is_immutable_key);
+        incoming.retain_paths(&manifest);
+
+        let mut current = self.load_trigrams().await?;
+        let before = (current.by_path.len(), current.row_groups_by_path.len());
+        current.retain_paths(&manifest);
+        if incoming.is_empty()
+            && (current.by_path.len(), current.row_groups_by_path.len()) == before
+        {
+            return Ok(());
+        }
+        current.by_path.extend(incoming.by_path);
+        current
+            .row_groups_by_path
+            .extend(incoming.row_groups_by_path);
+        let bytes = serde_json::to_vec(&current).context("serializing trigram sidecar")?;
+        let _timer = self.phase_timer(IngestPhase::TrigramPut);
+        self.store
+            .put(&self.trigrams_path(), bytes.into())
+            .await
+            .context("writing deferred trigram sidecar")?;
         Ok(())
     }
 
@@ -329,18 +374,20 @@ impl Ingestor {
     /// concurrency: load → merge (skipping any path already present, so a retry or
     /// a content-hash duplicate can't double-count) → commit; retry on conflict.
     async fn append_files(&self, files: &[DataFile]) -> anyhow::Result<()> {
-        // Sidecar first: it may run ahead of the manifest (an entry for a file
-        // not yet listed is simply never looked up), but must not lag it, or a
-        // text query could miss pruning it was entitled to.
-        let mut incoming = TrigramIndex::default();
-        for f in files {
-            if let Some(t) = &f.message_trigrams {
-                incoming.insert(f.path.clone(), t.clone());
+        if !self.defer_trigrams {
+            // Sidecar first: it may run ahead of the manifest (an entry for a file
+            // not yet listed is simply never looked up), but must not lag it, or a
+            // text query could miss pruning it was entitled to.
+            let mut incoming = TrigramIndex::default();
+            for f in files {
+                if let Some(t) = &f.message_trigrams {
+                    incoming.insert(f.path.clone(), t.clone());
+                }
             }
-        }
-        {
-            let _timer = self.phase_timer(IngestPhase::TrigramMerge);
-            self.merge_trigrams(&incoming).await?;
+            {
+                let _timer = self.phase_timer(IngestPhase::TrigramMerge);
+                self.merge_trigrams(&incoming).await?;
+            }
         }
 
         for _ in 0..MAX_COMMIT_RETRIES {
@@ -550,7 +597,9 @@ impl Ingestor {
             if self.commit_manifest(&manifest, base).await? == CommitOutcome::Committed {
                 // Retired tombstones are gone from the manifest; drop their
                 // sidecar entries now so the text index shrinks with the files.
-                let _ = self.prune_trigrams(&manifest).await;
+                if !self.defer_trigrams {
+                    let _ = self.prune_trigrams(&manifest).await;
+                }
                 return Ok(deleted.len());
             }
             // Conflict: another writer changed the manifest. Reload and retry; the
@@ -739,12 +788,14 @@ impl Ingestor {
         prepared: PreparedCompaction,
     ) -> anyhow::Result<Option<(Vec<CompactionReport>, bool)>> {
         let mut incoming = TrigramIndex::default();
-        for f in &prepared.new_files {
-            if let Some(t) = &f.message_trigrams {
-                incoming.insert(f.path.clone(), t.clone());
-            }
-            if let Some(rgs) = &f.row_group_trigrams {
-                incoming.insert_row_groups(f.path.clone(), rgs.clone());
+        if !self.defer_trigrams {
+            for f in &prepared.new_files {
+                if let Some(t) = &f.message_trigrams {
+                    incoming.insert(f.path.clone(), t.clone());
+                }
+                if let Some(rgs) = &f.row_group_trigrams {
+                    incoming.insert_row_groups(f.path.clone(), rgs.clone());
+                }
             }
         }
         for _ in 0..MAX_COMMIT_RETRIES {
@@ -756,7 +807,9 @@ impl Ingestor {
             }
             // Appends keep existing descriptors in order. Retain their suffix
             // and the current tombstones so a CAS retry can reuse the output.
-            self.merge_trigrams(&incoming).await?;
+            if !self.defer_trigrams {
+                self.merge_trigrams(&incoming).await?;
+            }
             let appended = manifest.files.split_off(prepared.original_files.len());
             manifest.files.clone_from(&prepared.new_files);
             manifest.files.extend(appended);
@@ -770,7 +823,9 @@ impl Ingestor {
                 }
             }
             if self.commit_manifest(&manifest, base).await? == CommitOutcome::Committed {
-                let _ = self.prune_trigrams(&manifest).await;
+                if !self.defer_trigrams {
+                    let _ = self.prune_trigrams(&manifest).await;
+                }
                 return Ok(Some((prepared.reports, prepared.more)));
             }
         }
@@ -786,6 +841,13 @@ pub struct PreparedCompaction {
     to_retire: Vec<String>,
     reports: Vec<CompactionReport>,
     more: bool,
+}
+
+impl PreparedCompaction {
+    /// Prepared descriptors available for optional sidecar publication after CAS.
+    pub fn files(&self) -> &[DataFile] {
+        &self.new_files
+    }
 }
 
 /// Per-tier outcome of a compaction run.
@@ -1069,6 +1131,120 @@ mod tests {
             predicted, merged,
             "pending estimate must equal files actually merged"
         );
+    }
+
+    #[tokio::test]
+    async fn text_planning_scans_committed_files_if_sidecar_read_fails() {
+        let clock = Arc::new(SimClock::default());
+        let store = Arc::new(verdigris_storage::SimObjectStore::new(clock.clone()));
+        let ing = Ingestor::new(store.clone(), "logs").with_clock(clock);
+        let files = ing
+            .ingest(
+                generate::generate(100, 0, 0),
+                &RoutingConfig::default(),
+                BatchPolicy::default(),
+            )
+            .await
+            .unwrap();
+
+        store.set_class(
+            &ing.trigrams_path(),
+            verdigris_core::model::StorageClass::GlacierFlexible,
+        );
+        assert!(
+            ing.load_trigrams().await.is_err(),
+            "publisher must see the read error"
+        );
+        let preds = [Predicate::message_contains("error")];
+        let manifest = ing.load_manifest_for(&preds).await.unwrap();
+        let selected = verdigris_core::estimate::select_files(&manifest, &Tier::ALL, None, &preds);
+        assert_eq!(selected.len(), files.len());
+        assert!(selected
+            .iter()
+            .all(|file| file.message_trigrams.is_none() && file.row_group_trigrams.is_none()));
+    }
+
+    #[tokio::test]
+    async fn deferred_trigram_publication_only_indexes_committed_immutable_files() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let ing = Ingestor::new(store.clone(), "logs").with_deferred_trigrams();
+        let files = ing
+            .ingest(
+                generate::generate(100, 0, 0),
+                &RoutingConfig::default(),
+                BatchPolicy::default(),
+            )
+            .await
+            .unwrap();
+        assert!(!files.is_empty());
+        assert!(ing.load_trigrams().await.unwrap().is_empty());
+
+        let mut incoming = TrigramIndex::default();
+        for file in &files {
+            incoming.insert(file.path.clone(), file.message_trigrams.clone().unwrap());
+        }
+        incoming.insert("logs/hot/part-ffffffffffffffff.parquet", Default::default());
+        ing.publish_deferred_trigrams(incoming).await.unwrap();
+        let index = ing.load_trigrams().await.unwrap();
+        assert_eq!(index.len(), files.len());
+        assert!(files
+            .iter()
+            .all(|file| index.by_path.contains_key(&file.path)));
+
+        // A second ingest and compaction commit while the sidecar is behind.
+        ing.ingest(
+            generate::generate(100, 1, 1_000_000),
+            &RoutingConfig::default(),
+            BatchPolicy::default(),
+        )
+        .await
+        .unwrap();
+        let prepared = ing
+            .prepare_compaction(10 * 1024 * 1024, usize::MAX)
+            .await
+            .unwrap();
+        assert!(!prepared.to_retire.is_empty());
+        let mut pending = TrigramIndex::default();
+        for file in prepared.files() {
+            if let Some(set) = &file.message_trigrams {
+                pending.insert(file.path.clone(), set.clone());
+            }
+        }
+        assert!(!pending.is_empty());
+        assert!(ing.publish_compaction(prepared).await.unwrap().is_some());
+
+        // A new reader must see the committed rows even before the pruning
+        // work from the old writer has reached storage.
+        let reopened = Ingestor::new(store, "logs").with_deferred_trigrams();
+        let manifest = reopened.load_manifest_with_trigrams().await.unwrap();
+        assert_eq!(
+            manifest.files.iter().map(|file| file.rows).sum::<u64>(),
+            200
+        );
+        assert!(manifest
+            .files
+            .iter()
+            .any(|file| file.message_trigrams.is_none()));
+        assert_eq!(reopened.load_trigrams().await.unwrap().len(), index.len());
+
+        let legacy = sample_file("logs/hot/part-00001.parquet");
+        reopened
+            .commit_files(std::slice::from_ref(&legacy))
+            .await
+            .unwrap();
+        pending.insert(legacy.path.clone(), Default::default());
+        reopened.publish_deferred_trigrams(pending).await.unwrap();
+        let updated = reopened.load_trigrams().await.unwrap();
+        assert!(!updated.is_empty());
+        assert!(!updated.by_path.contains_key(&legacy.path));
+        assert!(manifest
+            .retired
+            .iter()
+            .all(|file| !updated.by_path.contains_key(&file.path)));
+        assert!(updated
+            .by_path
+            .keys()
+            .all(|path| manifest.files.iter().any(|file| &file.path == path)));
     }
 
     #[tokio::test]
