@@ -65,6 +65,9 @@ sed "s/^cores = .*/cores = $query_cores/" bench/config/loadtest.toml > "$out/con
 if [[ "${PROFILE_INGEST_PHASES:-0}" == 1 ]]; then
   sed -i '/^\[ingest\]$/a profile_phases = true' "$out/config.toml"
 fi
+if [[ "${VDG_BENCH_DEFER_TRIGRAMS:-0}" == 1 ]]; then
+  sed -i '/^\[ingest\]$/a defer_trigram_publication = true' "$out/config.toml"
+fi
 chmod 644 "$out/config.toml"
 start_vdg() {
   vdg=$(docker run -d --pull never --network "$net" --cpus="$vdg_cpus" --memory=4g -p 127.0.0.1::8080 \
