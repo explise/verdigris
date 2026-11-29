@@ -50,7 +50,7 @@ use verdigris_core::batch::LogRecord;
 use verdigris_core::clock::Clock;
 use verdigris_core::config::{Config, StorageConfig};
 use verdigris_core::cost::{self, RetrievalMode};
-use verdigris_core::manifest::Manifest;
+use verdigris_core::manifest::{DataFile, Manifest, TrigramIndex};
 use verdigris_core::model::Tier;
 use verdigris_ingest::phases::{IngestPhase, IngestPhaseMetrics, PhaseTimer};
 use verdigris_ingest::wire::JsonLog;
@@ -145,6 +145,7 @@ struct AppState {
     /// table; per-query execution memory remains isolated in the engine.
     query_cache: Arc<QueryCache>,
     dashboard_cache: Option<Arc<DashboardCache>>,
+    trigram_publisher: Option<TrigramPublisher>,
     /// Audit records are persisted by one background writer. Handlers enqueue a
     /// job and wait (bounded) for its acknowledgement, so a healthy store makes
     /// the record durable before the response is released. The queue bounds
@@ -193,6 +194,105 @@ impl AppState {
         self.ingest_phases
             .as_ref()
             .map(|metrics| metrics.timer(self.clock.as_ref(), phase))
+    }
+}
+
+// Every job can carry at most 128 fixed-size trigram bitmaps (about 0.8 MiB)
+// plus bounded path keys. Eight slots bound queued work during a stalled PUT.
+const TRIGRAM_QUEUE_CAPACITY: usize = 8;
+const TRIGRAM_JOB_MAX_SETS: usize = 128;
+const TRIGRAM_JOB_MAX_PATH_BYTES: usize = 256;
+
+#[derive(Default)]
+struct TrigramPublisherMetrics {
+    dropped: AtomicU64,
+    published: AtomicU64,
+    failed: AtomicU64,
+    max_lag_us: AtomicU64,
+}
+
+#[derive(Clone)]
+struct TrigramPublisher {
+    tx: tokio::sync::mpsc::Sender<TrigramJob>,
+    metrics: Arc<TrigramPublisherMetrics>,
+}
+
+struct TrigramJob {
+    index: TrigramIndex,
+    ready_us: u64,
+}
+
+impl TrigramPublisher {
+    fn index(files: &[DataFile]) -> Option<TrigramIndex> {
+        let mut index = TrigramIndex::default();
+        let mut sets = 0usize;
+        for file in files.iter().filter(|file| file.is_immutable_key()) {
+            let count = usize::from(file.message_trigrams.is_some())
+                + file.row_group_trigrams.as_ref().map_or(0, Vec::len);
+            if count == 0 {
+                continue;
+            }
+            sets = sets.saturating_add(count);
+            if sets > TRIGRAM_JOB_MAX_SETS || file.path.len() > TRIGRAM_JOB_MAX_PATH_BYTES {
+                return None;
+            }
+            if let Some(set) = &file.message_trigrams {
+                index.insert(file.path.clone(), set.clone());
+            }
+            if let Some(groups) = &file.row_group_trigrams {
+                index.insert_row_groups(file.path.clone(), groups.clone());
+            }
+        }
+        Some(index)
+    }
+
+    fn enqueue(&self, index: impl FnOnce() -> Option<TrigramIndex>, clock: &dyn Clock) {
+        if let Ok(slot) = self.tx.try_reserve() {
+            if let Some(index) = index() {
+                slot.send(TrigramJob {
+                    index,
+                    ready_us: clock.monotonic_micros(),
+                });
+                return;
+            }
+        }
+        self.metrics.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+async fn run_trigram_publisher(
+    ingestor: verdigris_ingest::Ingestor,
+    clock: Arc<dyn Clock>,
+    mut rx: tokio::sync::mpsc::Receiver<TrigramJob>,
+    metrics: Arc<TrigramPublisherMetrics>,
+) {
+    while let Some(mut batch) = rx.recv().await {
+        let mut jobs = 1;
+        // Coalesce only an already-queued bounded batch. A busy sender cannot
+        // indefinitely postpone writing.
+        for _ in 1..TRIGRAM_QUEUE_CAPACITY {
+            let Ok(next) = rx.try_recv() else { break };
+            batch.index.by_path.extend(next.index.by_path);
+            batch
+                .index
+                .row_groups_by_path
+                .extend(next.index.row_groups_by_path);
+            batch.ready_us = batch.ready_us.min(next.ready_us);
+            jobs += 1;
+        }
+        match ingestor.publish_deferred_trigrams(batch.index).await {
+            Ok(()) => {
+                metrics.published.fetch_add(jobs, Ordering::Relaxed);
+            }
+            Err(error) => {
+                metrics.failed.fetch_add(jobs, Ordering::Relaxed);
+                tracing::warn!(%error, "optional trigram publication failed");
+            }
+        }
+        metrics.max_lag_us.fetch_max(
+            clock.monotonic_micros().saturating_sub(batch.ready_us),
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -934,6 +1034,24 @@ async fn h_prometheus(State(st): State<AppState>) -> Response {
             );
         }
     }
+    if let Some(publisher) = &st.trigram_publisher {
+        let metrics = &publisher.metrics;
+        let _ = write!(
+            body,
+            concat!(
+                "verdigris_trigram_pending_jobs {}\n",
+                "verdigris_trigram_dropped_jobs_total {}\n",
+                "verdigris_trigram_published_jobs_total {}\n",
+                "verdigris_trigram_failed_jobs_total {}\n",
+                "verdigris_trigram_max_lag_microseconds {}\n",
+            ),
+            TRIGRAM_QUEUE_CAPACITY - publisher.tx.capacity(),
+            metrics.dropped.load(Ordering::Relaxed),
+            metrics.published.load(Ordering::Relaxed),
+            metrics.failed.load(Ordering::Relaxed),
+            metrics.max_lag_us.load(Ordering::Relaxed),
+        );
+    }
     ([(CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
 }
 
@@ -1412,15 +1530,25 @@ async fn maybe_compact(
     retired_grace_ms: u64,
     metrics: &CompactionMetrics,
     phases: Option<&IngestPhaseMetrics>,
+    trigram_publisher: Option<&TrigramPublisher>,
 ) -> anyhow::Result<()> {
-    let ingestor = verdigris_ingest::Ingestor::new(s.clone(), table)
+    let mut ingestor = verdigris_ingest::Ingestor::new(s.clone(), table)
         .with_clock(clock.clone())
         .with_retired_grace_ms(retired_grace_ms);
+    if trigram_publisher.is_some() {
+        ingestor = ingestor.with_deferred_trigrams();
+    }
     // Reclaim expired tombstones even when there is no merge work this tick:
     // otherwise the last compaction's old files would stay forever once the
     // backlog falls below the trigger.
-    if let Err(e) = ingestor.reclaim_retired(retired_grace_ms).await {
-        tracing::warn!(error = %e, "retired-file reclamation failed");
+    match ingestor.reclaim_retired(retired_grace_ms).await {
+        Ok(removed) if removed > 0 => {
+            if let Some(publisher) = trigram_publisher {
+                publisher.enqueue(|| Some(TrigramIndex::default()), clock.as_ref());
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "retired-file reclamation failed"),
+        Ok(_) => {}
     }
     let manifest = ingestor.load_manifest().await?;
     let max_tier_pending = verdigris_ingest::pending_compaction(&manifest, target_bytes)
@@ -1439,6 +1567,8 @@ async fn maybe_compact(
         let prepared = ingestor
             .prepare_compaction(target_bytes, max_merge_files)
             .await?;
+        let pending_trigrams =
+            trigram_publisher.and_then(|_| TrigramPublisher::index(prepared.files()));
         let guard = {
             let _timer =
                 phases.map(|metrics| metrics.timer(clock.as_ref(), IngestPhase::CompactLockWait));
@@ -1455,6 +1585,9 @@ async fn maybe_compact(
         let Some((reports, more)) = outcome else {
             break;
         };
+        if let Some(publisher) = trigram_publisher {
+            publisher.enqueue(|| pending_trigrams, clock.as_ref());
+        }
         passes += 1;
         total_merged += reports.iter().map(|r| r.files_merged).sum::<usize>();
         if !more {
@@ -1678,7 +1811,24 @@ pub async fn serve_with_clock(
         None => VecDeque::new(),
     };
 
+    let (trigram_publisher, trigram_handle) =
+        if role.serves_writes() && cfg.ingest.defer_trigram_publication {
+            let (tx, rx) = tokio::sync::mpsc::channel(TRIGRAM_QUEUE_CAPACITY);
+            let metrics = Arc::new(TrigramPublisherMetrics::default());
+            let ingestor = verdigris_ingest::Ingestor::new(query_store.clone(), table.clone())
+                .with_clock(clock.clone());
+            let handle = tokio::spawn(run_trigram_publisher(
+                ingestor,
+                clock.clone(),
+                rx,
+                metrics.clone(),
+            ));
+            (Some(TrigramPublisher { tx, metrics }), Some(handle))
+        } else {
+            (None, None)
+        };
     let state = AppState {
+        trigram_publisher,
         dashboard_cache: cfg
             .query
             .dashboard_snapshot_cache
@@ -1747,6 +1897,7 @@ pub async fn serve_with_clock(
             let phases = state.ingest_phases.clone();
             let lock = state.ingest_lock.clone();
             let ccfg = state.cfg.compaction.clone();
+            let trigram_publisher = state.trigram_publisher.clone();
             let clock = state.clock.clone();
             tokio::spawn(async move {
                 let target = ccfg.target_bytes();
@@ -1764,6 +1915,7 @@ pub async fn serve_with_clock(
                         ccfg.retired_grace_ms(),
                         &cm,
                         phases.as_deref(),
+                        trigram_publisher.as_ref(),
                     )
                     .await
                     {
@@ -1898,7 +2050,11 @@ pub async fn serve_with_clock(
     }
     println!("  remember to set USE_MOCKS = false in frontend/api.js");
     let server = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
-    server.await.context("http server")?;
+    let server_result = server.await;
+    if let Some(handle) = trigram_handle {
+        handle.abort();
+    }
+    server_result.context("http server")?;
 
     // Every handler has returned; drop the last sender so the audit worker sees
     // the channel close, then give it a bounded deadline to flush what is queued.
@@ -2722,6 +2878,9 @@ async fn ingest_write_then_commit(
             .with_clock(st.clock.clone())
             .with_phase_metrics(metrics.clone());
     }
+    if st.trigram_publisher.is_some() {
+        ingestor = ingestor.with_deferred_trigrams();
+    }
     let written = ingestor
         .write_batches(records, &st.cfg.routing, st.cfg.ingest.batch_policy())
         .await?;
@@ -2732,6 +2891,10 @@ async fn ingest_write_then_commit(
             st.ingest_lock.lock().await
         };
         ingestor.commit_files(&written).await?;
+        drop(_guard);
+        if let Some(publisher) = &st.trigram_publisher {
+            publisher.enqueue(|| TrigramPublisher::index(&written), st.clock.as_ref());
+        }
     }
     Ok(written)
 }
@@ -3791,6 +3954,7 @@ mod tests {
             verdigris_ingest::DEFAULT_RETIRED_GRACE_MS,
             &metrics,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -3813,6 +3977,7 @@ mod tests {
             2,
             verdigris_ingest::DEFAULT_RETIRED_GRACE_MS,
             &metrics,
+            None,
             None,
         )
         .await
@@ -4091,8 +4256,35 @@ mod tests {
             store,
             query_cache: Arc::new(QueryCache::new(1024 * 1024)),
             dashboard_cache: None,
+            trigram_publisher: None,
             audit_tx: tx,
         }
+    }
+
+    #[tokio::test]
+    async fn a_full_trigram_queue_does_not_block_durable_ingest() {
+        let store: Store = Arc::new(object_store::memory::InMemory::new());
+        let (audit_tx, _) = tokio::sync::mpsc::channel(1);
+        let mut st = audit_test_state(store.clone(), audit_tx);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let publisher = TrigramPublisher {
+            tx,
+            metrics: Arc::new(TrigramPublisherMetrics::default()),
+        };
+        publisher.enqueue(|| Some(TrigramIndex::default()), st.clock.as_ref());
+        st.trigram_publisher = Some(publisher.clone());
+
+        let rows = verdigris_ingest::generate::generate(20, 0, 0);
+        tokio::time::timeout(Duration::from_secs(2), ingest_write_then_commit(&st, rows))
+            .await
+            .expect("a full optional queue cannot block ingest")
+            .unwrap_or_else(|err| panic!("{}", err.message));
+
+        let ingestor = verdigris_ingest::Ingestor::new(store, st.table.as_str());
+        let manifest = ingestor.load_manifest().await.unwrap();
+        assert_eq!(manifest.files.iter().map(|file| file.rows).sum::<u64>(), 20);
+        assert!(ingestor.load_trigrams().await.unwrap().is_empty());
+        assert_eq!(publisher.metrics.dropped.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

@@ -50,6 +50,8 @@ pub struct IngestConfig {
     pub max_batch_bytes: usize,
     /// Collect fixed-cardinality timing counters for ingest and compaction.
     pub profile_phases: bool,
+    /// Publish optional trigram indexes after the durable ingest acknowledgement.
+    pub defer_trigram_publication: bool,
 }
 
 impl Default for IngestConfig {
@@ -61,6 +63,7 @@ impl Default for IngestConfig {
             max_batch_rows: batch.max_rows,
             max_batch_bytes: batch.max_bytes,
             profile_phases: false,
+            defer_trigram_publication: false,
         }
     }
 }
