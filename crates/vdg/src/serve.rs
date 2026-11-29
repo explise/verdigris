@@ -16,6 +16,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,6 +52,7 @@ use verdigris_core::config::{Config, StorageConfig};
 use verdigris_core::cost::{self, RetrievalMode};
 use verdigris_core::manifest::Manifest;
 use verdigris_core::model::Tier;
+use verdigris_ingest::phases::{IngestPhase, IngestPhaseMetrics, PhaseTimer};
 use verdigris_ingest::wire::JsonLog;
 use verdigris_query::engine::{QueryCache, QueryLimits, ResultTooLarge};
 use verdigris_query::index::IndexedFile;
@@ -97,6 +99,7 @@ struct AppState {
     /// DaemonSet fanning in) must not interleave. Cross-process/replica
     /// concurrency still needs Iceberg commits — a known, documented gap.
     ingest_lock: Arc<tokio::sync::Mutex<()>>,
+    ingest_phases: Option<Arc<IngestPhaseMetrics>>,
     /// Serializes writes to the alerts doc — a scheduler tick and a concurrent
     /// create/delete must not clobber each other's read-modify-write.
     alerts_lock: Arc<tokio::sync::Mutex<()>>,
@@ -182,6 +185,14 @@ impl DashboardSnapshot {
                 .iter()
                 .map(Box::as_ref)
                 .eq(manifest.files.iter().map(|f| f.path.as_str()))
+    }
+}
+
+impl AppState {
+    fn ingest_phase_timer(&self, phase: IngestPhase) -> Option<PhaseTimer<'_>> {
+        self.ingest_phases
+            .as_ref()
+            .map(|metrics| metrics.timer(self.clock.as_ref(), phase))
     }
 }
 
@@ -877,11 +888,39 @@ async fn track_metrics(
 /// `GET /metrics` — Prometheus text exposition for the service itself. Open (no
 /// auth), like `/healthz`, so a scraper can always reach it.
 async fn h_prometheus(State(st): State<AppState>) -> Response {
-    (
-        [(CONTENT_TYPE, "text/plain; version=0.0.4")],
-        st.metrics.render(),
-    )
-        .into_response()
+    let mut body = st.metrics.render();
+    if let Some(metrics) = &st.ingest_phases {
+        body.push_str(concat!(
+            "# TYPE verdigris_ingest_phase_observations_total counter\n",
+            "# TYPE verdigris_ingest_phase_microseconds_total counter\n",
+            "# TYPE verdigris_ingest_phase_microseconds_max gauge\n",
+        ));
+        let (payload_bytes, conflicts) = metrics.manifest_totals();
+        let _ = write!(
+            body,
+            concat!(
+                "# TYPE verdigris_ingest_manifest_payload_bytes_total counter\n",
+                "verdigris_ingest_manifest_payload_bytes_total {}\n",
+                "# TYPE verdigris_ingest_manifest_cas_conflicts_total counter\n",
+                "verdigris_ingest_manifest_cas_conflicts_total {}\n",
+            ),
+            payload_bytes, conflicts
+        );
+        for phase in IngestPhase::ALL {
+            let (total_us, max_us, count) = metrics.totals(phase);
+            let phase = phase.label();
+            let _ = write!(
+                body,
+                concat!(
+                    "verdigris_ingest_phase_observations_total{{phase=\"{0}\"}} {1}\n",
+                    "verdigris_ingest_phase_microseconds_total{{phase=\"{0}\"}} {2}\n",
+                    "verdigris_ingest_phase_microseconds_max{{phase=\"{0}\"}} {3}\n",
+                ),
+                phase, count, total_us, max_us,
+            );
+        }
+    }
+    ([(CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
 }
 
 /// An error response: a status code + a JSON `{ "error": ... }` body. Defaults to
@@ -1358,6 +1397,7 @@ async fn maybe_compact(
     max_merge_files: usize,
     retired_grace_ms: u64,
     metrics: &CompactionMetrics,
+    phases: Option<&IngestPhaseMetrics>,
 ) -> anyhow::Result<()> {
     let ingestor = verdigris_ingest::Ingestor::new(s.clone(), table)
         .with_clock(clock.clone())
@@ -1378,21 +1418,32 @@ async fn maybe_compact(
         return Ok(()); // not enough small files yet to be worth a rewrite
     }
 
-    // Drain the backlog with bounded passes. Each pass holds the ingest lock only
-    // for its capped merge, then releases it (yield) so ingest can interleave —
-    // a large backlog no longer stalls ingest in one long pass. The 10k-pass cap
-    // is a runaway backstop; file count strictly drops per pass, so it terminates.
+    // Encode and upload immutable outputs without blocking foreground commits.
     let mut total_merged = 0usize;
     let mut passes = 0usize;
-    loop {
-        let _g = ingest_lock.lock().await;
-        let (reports, more) = ingestor
-            .compact_bounded(target_bytes, max_merge_files)
+    for _ in 0..10_000 {
+        let prepared = ingestor
+            .prepare_compaction(target_bytes, max_merge_files)
             .await?;
-        drop(_g);
-        total_merged += reports.iter().map(|r| r.files_merged).sum::<usize>();
+        let guard = {
+            let _timer =
+                phases.map(|metrics| metrics.timer(clock.as_ref(), IngestPhase::CompactLockWait));
+            ingest_lock.lock().await
+        };
+        let outcome = {
+            let _timer =
+                phases.map(|metrics| metrics.timer(clock.as_ref(), IngestPhase::CompactPass));
+            ingestor.publish_compaction(prepared).await?
+        };
+        drop(guard);
+        // An overlapping compaction invalidated this snapshot. Try again on
+        // the next scheduled tick with a fresh snapshot.
+        let Some((reports, more)) = outcome else {
+            break;
+        };
         passes += 1;
-        if !more || passes >= 10_000 {
+        total_merged += reports.iter().map(|r| r.files_merged).sum::<usize>();
+        if !more {
             break;
         }
         tokio::task::yield_now().await;
@@ -1610,6 +1661,10 @@ pub async fn serve_with_clock(
             .query
             .dashboard_snapshot_cache
             .then(|| Arc::new(DashboardCache::default())),
+        ingest_phases: cfg
+            .ingest
+            .profile_phases
+            .then(|| Arc::new(IngestPhaseMetrics::default())),
         cfg: Arc::new(cfg),
         table: Arc::new(table),
         ingest_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1667,6 +1722,7 @@ pub async fn serve_with_clock(
         if let Ok(s) = store(&state) {
             let table = state.table.clone();
             let cm = state.compaction.clone();
+            let phases = state.ingest_phases.clone();
             let lock = state.ingest_lock.clone();
             let ccfg = state.cfg.compaction.clone();
             let clock = state.clock.clone();
@@ -1685,6 +1741,7 @@ pub async fn serve_with_clock(
                         ccfg.max_merge_files_per_pass,
                         ccfg.retired_grace_ms(),
                         &cm,
+                        phases.as_deref(),
                     )
                     .await
                     {
@@ -2635,15 +2692,23 @@ fn ingest_permit(st: &AppState) -> Result<tokio::sync::OwnedSemaphorePermit, App
 /// which is what keeps in-flight bodies from piling up in memory.
 async fn ingest_write_then_commit(
     st: &AppState,
-    ingestor: &verdigris_ingest::Ingestor,
     records: Vec<LogRecord>,
 ) -> Result<Vec<verdigris_core::manifest::DataFile>, AppError> {
+    let mut ingestor = verdigris_ingest::Ingestor::new(store(st)?, st.table.as_str());
+    if let Some(metrics) = &st.ingest_phases {
+        ingestor = ingestor
+            .with_clock(st.clock.clone())
+            .with_phase_metrics(metrics.clone());
+    }
     let written = ingestor
         .write_batches(records, &st.cfg.routing, st.cfg.ingest.batch_policy())
         .await?;
 
     if !written.is_empty() {
-        let _guard = st.ingest_lock.lock().await;
+        let _guard = {
+            let _timer = st.ingest_phase_timer(IngestPhase::LockWait);
+            st.ingest_lock.lock().await
+        };
         ingestor.commit_files(&written).await?;
     }
     Ok(written)
@@ -2651,7 +2716,10 @@ async fn ingest_write_then_commit(
 
 async fn h_ingest(State(st): State<AppState>, body: String) -> ApiResult {
     let _permit = ingest_permit(&st)?;
-    let (records, skipped, first_err) = parse_ingest_body(&body);
+    let (records, skipped, first_err) = {
+        let _timer = st.ingest_phase_timer(IngestPhase::Parse);
+        parse_ingest_body(&body)
+    };
     if records.is_empty() {
         return Err(AppError::bad_request(first_err.unwrap_or_else(|| {
             "no valid log records in request body (expected NDJSON, a JSON object, or a JSON array)"
@@ -2660,9 +2728,7 @@ async fn h_ingest(State(st): State<AppState>, body: String) -> ApiResult {
     }
     let ingested = records.len();
 
-    let s = store(&st)?;
-    let ingestor = verdigris_ingest::Ingestor::new(s, st.table.as_str());
-    let written = ingest_write_then_commit(&st, &ingestor, records).await?;
+    let written = ingest_write_then_commit(&st, records).await?;
     let bytes: u64 = written.iter().map(|f| f.bytes).sum();
     st.metrics
         .ingest_records
@@ -2682,7 +2748,10 @@ async fn h_ingest(State(st): State<AppState>, body: String) -> ApiResult {
 /// `/v1/ingest`. OTLP/JSON only (no protobuf/gRPC) to keep deps light.
 async fn h_otlp(State(st): State<AppState>, body: String) -> ApiResult {
     let _permit = ingest_permit(&st)?;
-    let records = verdigris_ingest::otlp::parse_otlp_json(&body).map_err(AppError::bad_request)?;
+    let records = {
+        let _timer = st.ingest_phase_timer(IngestPhase::Parse);
+        verdigris_ingest::otlp::parse_otlp_json(&body).map_err(AppError::bad_request)?
+    };
     if records.is_empty() {
         return Err(AppError::bad_request(
             "no log records in OTLP request (expected resourceLogs[].scopeLogs[].logRecords[])",
@@ -2690,9 +2759,7 @@ async fn h_otlp(State(st): State<AppState>, body: String) -> ApiResult {
     }
     let ingested = records.len();
 
-    let s = store(&st)?;
-    let ingestor = verdigris_ingest::Ingestor::new(s, st.table.as_str());
-    let written = ingest_write_then_commit(&st, &ingestor, records).await?;
+    let written = ingest_write_then_commit(&st, records).await?;
     let bytes: u64 = written.iter().map(|f| f.bytes).sum();
     st.metrics
         .ingest_records
@@ -3701,6 +3768,7 @@ mod tests {
             128,
             verdigris_ingest::DEFAULT_RETIRED_GRACE_MS,
             &metrics,
+            None,
         )
         .await
         .unwrap();
@@ -3723,6 +3791,7 @@ mod tests {
             2,
             verdigris_ingest::DEFAULT_RETIRED_GRACE_MS,
             &metrics,
+            None,
         )
         .await
         .unwrap();
@@ -3980,6 +4049,7 @@ mod tests {
             cfg: Arc::new(Config::default()),
             table: Arc::new("t".into()),
             ingest_lock: Arc::new(tokio::sync::Mutex::new(())),
+            ingest_phases: None,
             alerts_lock: Arc::new(tokio::sync::Mutex::new(())),
             alert_seq: Arc::new(AtomicU64::new(0)),
             audit_replica: Arc::from("test-replica"),
