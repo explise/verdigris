@@ -1,7 +1,7 @@
-name: Manifest write and runner pressure at 40k
+name: Server-side PUT timing at 40k
 on:
   push:
-    branches: [codex/perf-manifest-write-40k]
+    branches: [codex/perf-minio-put-trace]
 permissions:
   contents: read
 jobs:
@@ -67,6 +67,15 @@ jobs:
                   print('pressure', stamp, *[line for line in lines if
                         line.startswith(('host ', 'vdg cpu.stat throttled_usec', 'minio cpu.stat throttled_usec', 'minio io.pressure'))], sep=' | ')
           PYREPORT
+      - name: Print bounded server trace digest
+        if: always()
+        run: |
+          file="$RUNNER_TEMP/verdigris-preload/minio-put-trace.jsonl"
+          if [[ -s "$file" ]]; then
+            wc -l "$file"
+            jq -sc 'map(select(.duration | type == "number")) | sort_by(.duration) | .[-10:]' "$file"
+            head -n 2 "$file"
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

@@ -27,7 +27,9 @@ net=
 vol=
 minio=
 vdg=
+stop_put_trace() { docker rm -f "$nonce-trace" >/dev/null 2>&1 || true; }
 cleanup() {
+  stop_put_trace
   if [[ -n "$vdg" ]]; then
     docker inspect --format 'OOMKilled={{.State.OOMKilled}} restarts={{.RestartCount}}' "$vdg" > "$out/vdg-state.txt" || true
     docker logs "$vdg" > "$out/vdg.log" 2>&1 || true
@@ -129,6 +131,18 @@ capture_phases() {
 if [[ "${PROFILE_INGEST_PHASES:-0}" == 1 ]]; then
   capture_phases initial
 fi
+# Scope server tracing to the measurement window. Never use verbose output.
+docker run -d --name "$nonce-trace" --network "$net" --log-opt max-size=8m --log-opt max-file=1 \
+  -e MC_HOST_local=http://minioadmin:minioadmin@minio:9000 "$mc" \
+  --json admin trace --call s3 --funcname s3.PutObject local >/dev/null
+# Prove the pinned client is receiving the PUT stream before starting timed load.
+for attempt in {1..10}; do
+  printf 'trace fixture preflight\n' | mc_run pipe local/verdigris/_trace_probe >/dev/null
+  if docker logs "$nonce-trace" 2>&1 | rg -q _trace_probe; then break; fi
+  if [[ "$attempt" == 10 ]]; then docker logs --tail 5 "$nonce-trace" >&2; exit 1; fi
+  sleep 1
+done
+mc_run rm local/verdigris/_trace_probe >/dev/null
 "$LOADGEN" --url "$url" --table logs "${corpus_args[@]}" --sustain-rows-per-sec "${ROWS_PER_S:-220000}" \
   --duration-secs "${DURATION_SECS:-600}" --batch-rows "${BATCH_ROWS:-10000}" \
   --concurrency "${LOADGEN_CONCURRENCY:-16}" --out "$out/run.json" > "$out/loadgen.log" 2>&1 &
@@ -171,6 +185,14 @@ while kill -0 "$load_pid" 2>/dev/null; do
 done
 wait "$load_pid"
 wait "$pressure_pid"
+docker logs "$nonce-trace" 2>/dev/null |
+  jq -c 'select(.funcname? or .trace.funcname? or .api? or .http?)
+    | (.trace // .)
+    | {time, path: (.path // .http.reqInfo.path), duration, statusCode: (.statusCode // .http.respInfo.statusCode)}' \
+  > "$out/minio-put-trace.jsonl"
+stop_put_trace
+test -s "$out/minio-put-trace.jsonl"
+
 if [[ "${PROFILE_INGEST_PHASES:-0}" == 1 ]]; then
   capture_phases final
   grep -qE '^verdigris_ingest_phase_observations_total\{phase="manifest_cas"\} [1-9][0-9]*$' "$out/phases-final.prom"
