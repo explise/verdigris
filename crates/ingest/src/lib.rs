@@ -1133,7 +1133,7 @@ mod tests {
     #[tokio::test]
     async fn deferred_trigram_publication_only_indexes_committed_immutable_files() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        let ing = Ingestor::new(store, "logs").with_deferred_trigrams();
+        let ing = Ingestor::new(store.clone(), "logs").with_deferred_trigrams();
         let files = ing
             .ingest(
                 generate::generate(100, 0, 0),
@@ -1149,13 +1149,68 @@ mod tests {
         for file in &files {
             incoming.insert(file.path.clone(), file.message_trigrams.clone().unwrap());
         }
-        incoming.insert("logs/hot/uncommitted.parquet", Default::default());
+        incoming.insert("logs/hot/part-ffffffffffffffff.parquet", Default::default());
         ing.publish_deferred_trigrams(incoming).await.unwrap();
         let index = ing.load_trigrams().await.unwrap();
         assert_eq!(index.len(), files.len());
         assert!(files
             .iter()
             .all(|file| index.by_path.contains_key(&file.path)));
+
+        // A second ingest and compaction commit while the sidecar is behind.
+        ing.ingest(
+            generate::generate(100, 1, 1_000_000),
+            &RoutingConfig::default(),
+            BatchPolicy::default(),
+        )
+        .await
+        .unwrap();
+        let prepared = ing
+            .prepare_compaction(10 * 1024 * 1024, usize::MAX)
+            .await
+            .unwrap();
+        assert!(!prepared.to_retire.is_empty());
+        let mut pending = TrigramIndex::default();
+        for file in prepared.files() {
+            if let Some(set) = &file.message_trigrams {
+                pending.insert(file.path.clone(), set.clone());
+            }
+        }
+        assert!(!pending.is_empty());
+        assert!(ing.publish_compaction(prepared).await.unwrap().is_some());
+
+        // A new reader must see the committed rows even before the pruning
+        // work from the old writer has reached storage.
+        let reopened = Ingestor::new(store, "logs").with_deferred_trigrams();
+        let manifest = reopened.load_manifest_with_trigrams().await.unwrap();
+        assert_eq!(
+            manifest.files.iter().map(|file| file.rows).sum::<u64>(),
+            200
+        );
+        assert!(manifest
+            .files
+            .iter()
+            .any(|file| file.message_trigrams.is_none()));
+        assert_eq!(reopened.load_trigrams().await.unwrap().len(), index.len());
+
+        let legacy = sample_file("logs/hot/part-00001.parquet");
+        reopened
+            .commit_files(std::slice::from_ref(&legacy))
+            .await
+            .unwrap();
+        pending.insert(legacy.path.clone(), Default::default());
+        reopened.publish_deferred_trigrams(pending).await.unwrap();
+        let updated = reopened.load_trigrams().await.unwrap();
+        assert!(!updated.is_empty());
+        assert!(!updated.by_path.contains_key(&legacy.path));
+        assert!(manifest
+            .retired
+            .iter()
+            .all(|file| !updated.by_path.contains_key(&file.path)));
+        assert!(updated
+            .by_path
+            .keys()
+            .all(|path| manifest.files.iter().any(|file| &file.path == path)));
     }
 
     #[tokio::test]
