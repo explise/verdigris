@@ -35,18 +35,14 @@ dependency-light; DataFusion and the HTTP server are behind feature flags.
 
 Every component is written against these seams from v1; they cannot be retrofitted.
 
-```
-                 ┌──────────────── crates/core (sans-I/O) ────────────────┐
-                 │  (state, event) -> (state, effects)                     │
-                 │  batching · compaction scheduling · tiering · restore   │
-                 │  workflow · catalog planning · cost estimation          │
-                 └───────┬───────────┬────────────┬────────────┬──────────┘
-                         │           │            │            │
-                   ObjectStore     Clock      ScanExecutor     Rng
-                         │           │            │            │
-        prod   AmazonS3/local   real time   DataFusionExec   OS entropy
-        sim    SimObjectStore   madsim      ModeledExec      seeded
-```
+<figure class="vdg-diagram">
+  <figcaption>Deterministic control plane</figcaption>
+  <ol class="vdg-flow">
+    <li><small>Model</small><strong>Core logic</strong><span>State + event → state + effects</span></li>
+    <li><small>Boundary</small><strong>Four seams</strong><span>Store, clock, executor, RNG</span></li>
+    <li><small>Runtime</small><strong>Production or simulation</strong><span>Real or deterministic implementations</span></li>
+  </ol>
+</figure>
 
 - **`ObjectStore`** — the `object_store` crate's trait. Production is `AmazonS3` (or local
   fs / in-memory); the simulator is `SimObjectStore`, which layers modeled latency (off the
@@ -64,12 +60,14 @@ Every component is written against these seams from v1; they cannot be retrofitt
 
 ## The write path (ingest)
 
-```
-records ──▶ Batcher ──▶ Arrow RecordBatch ──▶ Parquet (zstd) ──▶ ObjectStore
-                                                     │
-                                                     ▼
-                                        Manifest (append file + stats)
-```
+<figure class="vdg-diagram">
+  <figcaption>Durable ingest</figcaption>
+  <ol class="vdg-flow">
+    <li><small>Collect</small><strong>Batch records</strong><span>Group and route by tier</span></li>
+    <li><small>Encode</small><strong>Write Parquet</strong><span>Arrow batches compressed with Zstandard</span></li>
+    <li><small>Publish</small><strong>Commit manifest</strong><span>Register written files and statistics</span></li>
+  </ol>
+</figure>
 
 1. **Sources.** Logs arrive via `POST /v1/ingest` (NDJSON, a single JSON object, or a JSON
    array — the shape Vector's HTTP sink emits) or `POST /v1/otlp/logs` (OTLP/HTTP JSON from
@@ -107,12 +105,17 @@ Real Iceberg (snapshots, partitions, concurrent-commit safety) is the future rep
 
 ## The read path (query in place)
 
-```
-SQL / search DSL ──▶ plan over manifest files ──▶ DataFusion ──▶ Parquet on S3
-                                                       │
-                                                       ▼
-                                              rows + histogram + stats
-```
+<figure class="vdg-diagram">
+  <figcaption>Shared scan planning</figcaption>
+  <ol class="vdg-flow">
+    <li><small>Request</small><strong>SQL or search</strong><span>Compile and normalize filters</span></li>
+    <li><small>Plan</small><strong>Select files</strong><span>Prune using the manifest</span></li>
+    <li class="vdg-flow__outputs">
+      <div><strong>Estimate</strong><span>Price the selected files</span></div>
+      <div><strong>Execute</strong><span>Scan them in DataFusion</span></div>
+    </li>
+  </ol>
+</figure>
 
 1. **Query language.** SQL (via DataFusion) is the portable interface. A concise **search
    DSL** (`service:auth status>=500 | last 1h`) compiles to SQL in `core::search`; raw SQL
@@ -121,29 +124,42 @@ SQL / search DSL ──▶ plan over manifest files ──▶ DataFusion ──�
    time window, prunable predicates, selected files — and both `/v1/query/estimate` and
    `/v1/query` consume it. The quote therefore prices exactly the file set execution
    registers.
-3. **Execution.** DataFusion reads Parquet **directly from object storage** — there is no
-   rehydration step. On the hot tier this is interactive; on cold tiers it depends on
-   Glacier retrieval (see the cost model). The object-store client, inferred schema and a
-   bounded Parquet metadata cache (footer, row groups, bloom filters, page index) are
-   reused across requests; execution memory stays per query. Query audit records are
-   queued to a background writer so the response does not wait on an object-store
-   read-modify-write.
+3. **Execution.** DataFusion reads available Parquet objects directly from object
+   storage. Glacier classes that require restoration must make objects readable
+   before DataFusion can scan them. The server shares an object-store client and
+   a bounded Parquet metadata cache across requests. Each query has its own
+   execution memory pool.
 4. **Response.** `/v1/query` returns `{ rows, stats, histogram }` in one envelope:
    a page of rows, a `~60`-bucket time histogram (total vs errors) tied to the table's time
    range, and stats (total matched events, scanned bytes, elapsed ms, engine, files).
    A rows-only caller sets `"histogram": false` and skips the second scan over the same
    files; `stats.events` then reports the returned page size rather than a total.
 
+Executed HTTP queries enqueue an audit record and wait for the persistence
+acknowledgement within a 250 ms budget. The worker can batch records into one
+conditional append. Timeouts and write failures are reported in metrics and leave
+query results available.
+
+An [opt-in minute-summary path](querying.md#exact-minute-summaries) merges exact
+per-file counts stored in the same manifest snapshot. The planner retains the
+raw scan scope for admission and estimates, so missing coverage can fall back
+to the ordinary Parquet read.
+
 ## Tiering & lifecycle
 
 Two mechanisms, working together:
 
-- **Write-time routing** places a log into a hot/warm/cold prefix by severity (above).
-- **S3 lifecycle policies** age data across storage classes over time
-  (`hot → warm → cold → expire`). `core::lifecycle` generates the AWS
-  `PutBucketLifecycleConfiguration` JSON; `vdg lifecycle --apply` pushes it to the bucket
-  (the Helm chart runs this automatically as a post-install hook, so tiering happens with
-  no manual step).
+- **Write-time routing** places a log into a hot/warm/cold prefix by severity
+  (above) and sets an initial S3 storage class on the data-file PUT: `STANDARD`
+  for hot and cold, `GLACIER_IR` for warm. Cold starts Standard so day-zero
+  compaction/query works; the lifecycle rule below moves it to Glacier. The
+  manifest and trigram sidecars stay `STANDARD` so reads never need a restore.
+- **Per-prefix S3 lifecycle rules** age data within each tier and expire it
+  (`hot → warm → cold → expire`). The rules are scoped to `{table}/hot/`,
+  `{table}/warm/` and `{table}/cold/`; `{table}/_metadata/` is deliberately
+  excluded. `core::lifecycle` generates the
+  `PutBucketLifecycleConfiguration` JSON; `vdg lifecycle --apply` pushes it to
+  the bucket (the Helm chart runs this automatically as a post-install hook).
 
 ## Compaction
 
@@ -156,6 +172,12 @@ cannot overwrite the file the winning manifest references. Old files move to the
 `retired` list and stay readable for `compaction.retired_grace_secs` (default 1 h) before
 reclamation, so a query that loaded the previous manifest can finish instead of hitting
 `NotFound` mid-scan. It is deterministic and idempotent.
+
+In the scheduled background path, compaction prepares replacement Parquet
+outside the ingest commit lock. It then publishes against the current manifest
+under the lock, preserving concurrent appends and retirement state. If a newer
+compaction generation makes the preparation stale, the scheduler can retry on a
+later pass.
 
 ## The cost model & estimator
 
@@ -176,22 +198,14 @@ bill. The estimator (`core::estimate`) makes this legible **before** a scan:
 production install can separate the single manifest **writer** from the stateless
 **readers** (see [ADR-0003](adr/0003-ingest-query-role-split.md)):
 
-```
-                Vector DaemonSet / OTel Collector
-                              │  POST /v1/ingest, /v1/otlp/logs
-                              ▼
-                 ┌─────────────────────────┐
-                 │  ingest Deployment (×1)  │  --role ingest   ← the sole manifest writer
-                 └────────────┬────────────┘
-                              │  writes Parquet + manifest
-                              ▼
-                        S3 (your bucket)
-                              ▲
-                              │  reads in place
-                 ┌────────────┴────────────┐
-   users / UI ──▶│  query Deployment (×N)  │  --role query    ← stateless, scales freely
-                 └─────────────────────────┘
-```
+<figure class="vdg-diagram">
+  <figcaption>Deployment with split roles</figcaption>
+  <ol class="vdg-flow">
+    <li><small>Write</small><strong>One ingest replica</strong><span>Writes Parquet and manifest</span></li>
+    <li><small>Store</small><strong>S3 bucket</strong><span>Shared catalog and data</span></li>
+    <li><small>Read</small><strong>Query replicas</strong><span>Serve SQL, API, and the web UI</span></li>
+  </ol>
+</figure>
 
 - **`all`** — every endpoint on one node (the local demo / single-pod default).
 - **`ingest`** — only the write endpoints; run exactly one as the manifest writer.

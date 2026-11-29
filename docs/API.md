@@ -80,7 +80,7 @@ Response:
     { "ts": "2026-07-04T12:37:23.403", "level": "ERROR", "service": "auth",
       "status": 503, "message": "…", "trace_id": "abc123", "attrs_json": "{…}" }
   ],
-  "stats": { "events": 60000, "scannedBytes": 787601, "elapsedMs": 6,
+  "stats": { "events": 60000, "eventsExact": true, "scannedBytes": 787601, "elapsedMs": 6,
              "manifestMs": 0, "planMs": 0,
              "engine": "datafusion", "files": 3 },
   "histogram": [ { "total": 807, "errors": 331 }, … ]   // ~60 buckets over the table's time range
@@ -89,8 +89,16 @@ Response:
 `stats.events` is the **total matched count** (histogram sum), not the returned row page,
 and `stats.eventsExact` says so. With `"histogram": false` no second scan runs, `histogram`
 is empty, and `events` is the returned row count instead (`eventsExact: false`).
-`elapsedMs` is engine time only; `manifestMs` and `planMs` are the manifest load and
-planning inputs before it.
+`elapsedMs` measures execution. `manifestMs`, `planMs`, and `auditMs` report
+separate phases, and `totalMs` measures the server request up to completion of
+the audit wait. An executed query waits up to 250 ms for the audit path. An audit
+timeout or persistence failure is recorded in metrics and the query still returns
+its result.
+
+Eligible [minute-summary queries](querying.md#exact-minute-summaries) keep
+`scannedBytes` at the planned Parquet scope. On a hit, the response adds
+`execution: "minute_summary"`, `minuteSummaryBytesUpperBound`, and
+`parquetDataBytesRead: 0` to `stats`.
 Rows carry attributes as the `attrs_json` string (schema-evolution escape hatch); the UI
 parses it into an `attrs` object.
 
@@ -184,13 +192,14 @@ computed from the manifest + cost model; a few series that require subsystems no
 
 | Endpoint | Returns |
 |---|---|
-| `GET /v1/metrics` | `{ ingestRate[], errorRate[], p99[], volumeByService[], tiles{}, queryCache{}, audit{}, compaction{} }` — series time-bucketed from the data; `p99` is **modeled** (no latency field yet). `audit` exposes queue depth, saturation/failure/timeout counters and last wait. |
+| `GET /v1/metrics` | `{ ingestRate[], errorRate[], p99[], volumeByService[], tiles{}, dashboardSnapshotHits, queryCache{}, audit{}, admission{}, compaction{} }` — series time-bucketed from the data; `p99` is **modeled** (no latency field yet). `audit` exposes queue depth, saturation/failure/timeout counters and last wait. |
 | `GET /v1/storage/tiers` | `{ tiers[], lifecycle[], compaction{}, totalGB, totalPerMonth }` — real per-tier bytes/objects/cost + compaction generation. |
 | `GET /v1/cost?days=N` | `{ rangeDays, monthToDate, projected, lastMonth, breakdown[], spendSeries[], vsHosted{}, expensiveQueries[] }` — `days` (default 30, clamped to 1–3650) sets the projection horizon; `expensiveQueries` comes from the query-history audit doc; `spendSeries` is empty until [#33](https://github.com/explise/verdigris/issues/33). |
 | `GET /v1/pipelines` | `{ sources[], transforms[], throughput[], dropRate, ingestLag, parquetRolls }` — lag/rolls derived from the manifest. |
 | `GET /v1/settings` | `{ bucket, region, retentionDays, queryCompute, confirmColdScans, routing[] }` — from live config. |
 | `GET /metrics` | Prometheus text. `verdigris_alert_evaluations_total` counts rule outcomes (`completed`, `shed`, `failed`, `disabled`) in committed background passes. `verdigris_alert_evaluation_pass_failures_total` counts passes that stopped before committing. Alert creation has its own HTTP outcome. |
-| `GET /v1/alerts` | `[]` — no alerting engine yet. |
+| `GET /v1/alerts` | Persisted SQL alert rules and their latest evaluation state. |
+| `POST /v1/alerts` / `DELETE /v1/alerts/{id}` | Create or delete SQL alert rules. Both require the write role. |
 
 ---
 

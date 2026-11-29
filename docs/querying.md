@@ -1,8 +1,8 @@
 # Querying
 
 Verdigris queries your logs **in place**: DataFusion reads Parquet straight out of object
-storage, registering exactly the files the manifest lists. There is no rehydration step —
-cold logs are always live, and you pay compute only when you actually query.
+storage, registering exactly the files the manifest lists. DataFusion reads available Parquet objects directly. Objects in Glacier storage classes
+that require a restore must be restored first.
 
 The query language is **SQL** (portable, no proprietary DSL to learn), plus a concise search
 DSL for the common case that compiles down to SQL. `POST /v1/query` accepts either; the
@@ -114,6 +114,26 @@ Response:
   `POST /v1/query/activity` for the chart. That keeps the first response to one scan and
   lets the chart load (and fail) independently.
 
+## Exact minute summaries
+
+Verdigris can answer one exact minute-aggregation query from file summaries in the
+manifest. Both the [writer and reader settings](configuration.md#minute-summaries)
+default to off. The writer records total and ERROR counts for epoch-aligned minutes
+in newly written and compacted files, within a metadata budget.
+
+To use the fast path, send the following SQL as one line to `POST /v1/query` with
+`"histogram": false`, no tier selection, and a JSON response. Match the spelling,
+spacing, and aliases in the example, and use your served table name.
+
+```sql
+SELECT date_bin(INTERVAL '60 seconds', ts, TIMESTAMP '1970-01-01T00:00:00') AS bucket, count(*) AS total, count(*) FILTER (WHERE level = 'ERROR') AS errors FROM logs GROUP BY bucket ORDER BY bucket
+```
+
+A summary hit reports `stats.execution: "minute_summary"` and
+`stats.parquetDataBytesRead: 0`. Unsupported requests and selected files without
+complete valid summary coverage fall back to the Parquet scan. The scan quote and
+admission limits continue to use the full planned Parquet scope.
+
 ## Arrow vs JSON responses
 
 By default the body is the JSON envelope above. Send `Accept:
@@ -151,8 +171,9 @@ Grounded in the current implementation, so you know what to expect:
   skip indexes at both file and row-group granularity: a "grep this stack trace" search for a
   rare term reads only the row groups whose trigrams admit it. It is a skip index, not an
   inverted index — no ranking, no phrase search — and `attrs_json` is not indexed.
-- **Query-time tier filtering** is not wired: a query currently scans all tiers regardless of
-  the UI's tier pills. Only the *cost estimate* is tier-aware (see [Cost & tiering](cost.md)).
+  Files without usable trigram metadata stay eligible for a normal scan.
+- **Tier filtering** applies to the query, the activity histogram, and the scan estimate.
+  Supply `tiers` to restrict the plan. Omit it or send an empty array to include all tiers.
 - Estimate/scan pruning is by time window, file min/max stats, `service`/`level` value
   stats, and trigram skip indexes (file + row group). The *estimate* is deliberately
   file-granular, so it never under-quotes a scan that row-group pruning then shortens.
