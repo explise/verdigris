@@ -4,22 +4,30 @@ template: product.html
 description: Query your logs in S3 with SQL. Verdigris is an open-source log engine that stores Parquet in your bucket and estimates what a scan will cost.
 ---
 
-<section class="intro" markdown>
-<p class="release"><i></i> Open-source log engine <span>Alpha</span></p>
+<section class="hero" markdown>
+<div class="signal" aria-hidden="true"><canvas></canvas></div>
+<div class="lead" markdown>
+<p class="release"><i></i> Verdigris <span>Open-source log engine</span></p>
 
-# Log analytics on <em>your S3.</em>
+# Investigate logs<br>where they live.
 
-Send logs to your bucket as Parquet. Search them with SQL and see the estimated retrieval cost before you run a query.
+Search Parquet logs in your own S3 bucket with SQL. See what a query will scan and what retrieval could cost before you run it.
 
 [Get started locally →](getting-started.md#evaluate-locally){ .primary }
-[View on GitHub ↗](https://github.com/explise/verdigris){ .secondary }
+[Explore a query ↓](#explore){ .secondary }
 
+</div>
 </section>
 
-<section class="showcase" aria-label="Product tour">
-<div class="tour-bar"><strong>Product tour</strong><div class="controls" aria-label="Select a product view" hidden><button type="button" data-view="logs" aria-pressed="true">Logs explorer</button><button type="button" data-view="storage" aria-pressed="false">Storage tiers</button></div></div>
-<figure id="logs"><a href="assets/explorer-logs.webp" aria-label="Open the full-size Logs explorer screenshot"><img src="assets/explorer-logs.webp" width="1280" height="720" alt="Verdigris Logs explorer with a query editor, a scan estimate, an activity histogram, and matching log events."></a><figcaption>Logs explorer <span>Demo data · Select image to enlarge</span></figcaption></figure>
-<figure id="storage" hidden><a href="assets/explorer-storage.webp" aria-label="Open the full-size storage tiers screenshot"><img loading="lazy" src="assets/explorer-storage.webp" width="1280" height="720" alt="Verdigris storage view showing hot, warm, and cold tiers, object counts, and lifecycle policy."></a><figcaption>Storage tiers <span>Demo data · Select image to enlarge</span></figcaption></figure>
+<section class="lab" id="explore" aria-labelledby="lab-heading">
+<div class="lab-head"><div><small>Interactive example</small><h2 id="lab-heading">Trace a checkout error.</h2></div><button class="playback" hidden type="button">Pause walkthrough</button></div>
+<div class="instrument">
+<div class="toolbar"><strong>Query explorer</strong><span>Sample dataset</span></div>
+<div class="filters" hidden aria-label="Query scope"><button type="button" aria-pressed="true">All events</button><button type="button" aria-pressed="false">Checkout</button><button type="button" aria-pressed="false">Errors only</button></div>
+<div class="readout"><div><small>SQL</small><pre><code id="statement">SELECT * FROM logs</code></pre></div><div><small>Estimated scan</small><strong id="scan">96 MiB</strong></div></div>
+<div class="files" aria-label="Selected Parquet files"><span id="file-count">12 of 12 files</span><div class="file-map" aria-hidden="true"></div></div>
+<div class="events"><small>Matching events</small><div id="event-list"><p>Checkout, gateway, and worker events from the sample files.</p></div></div>
+</div>
 </section>
 
 <section class="workflow" aria-label="Storage and query workflow" markdown>
@@ -43,6 +51,16 @@ GROUP BY service
 ORDER BY errors DESC;
 ```
 
+</div>
+</section>
+
+<section class="product-views" aria-label="Application screenshots" markdown>
+
+## Inside Verdigris
+
+<div class="screens">
+<figure><a href="assets/explorer-logs.webp"><img loading="lazy" width="1280" height="720" src="assets/explorer-logs.webp" alt="Enlarge the Logs explorer with sample query results and an activity histogram."></a><figcaption>Logs explorer</figcaption></figure>
+<figure><a href="assets/explorer-storage.webp"><img loading="lazy" width="1280" height="720" src="assets/explorer-storage.webp" alt="Enlarge the storage console showing sample hot, warm, and cold tiers."></a><figcaption>Storage tiers</figcaption></figure>
 </div>
 </section>
 

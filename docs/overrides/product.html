@@ -17,18 +17,6 @@
   </div></header>
   <main id="main">{{ page.content }}</main>
   <footer><b>Verdigris</b><a href="{{ config.repo_url }}/blob/main/LICENSE">Apache 2.0 license ↗</a></footer>
-  <script>
-    const controls = document.querySelector('.controls');
-    controls.hidden = false;
-    controls.addEventListener('click', event => {
-      const selected = event.target.closest('button');
-      if (!selected) return;
-      for (const button of controls.querySelectorAll('button')) {
-        const active = button === selected;
-        button.setAttribute('aria-pressed', String(active));
-        document.getElementById(button.dataset.view).hidden = !active;
-      }
-    });
-  </script>
+  <script src="{{ 'javascripts/product-demo.js' | url }}" defer></script>
 </body>
 </html>
