@@ -263,6 +263,7 @@ struct AuditMetrics {
 struct AuditJob {
     rec: QueryRecord,
     ack: tokio::sync::oneshot::Sender<Result<(), String>>,
+    audit_started_us: u64,
 }
 
 /// Counters for query admission (issue #29).
@@ -595,6 +596,7 @@ async fn commit_audit_batch(
 async fn audit_worker(
     s: Store,
     table: String,
+    clock: Arc<dyn Clock>,
     mut rx: tokio::sync::mpsc::Receiver<AuditJob>,
     metrics: Arc<AuditMetrics>,
 ) {
@@ -607,10 +609,12 @@ async fn audit_worker(
                 Err(_) => break,
             }
         }
+        let batch_started_us = clock.monotonic_micros();
         let records: Vec<QueryRecord> = batch.iter().map(|j| j.rec.clone()).collect();
         let result = commit_audit_batch(&s, &table, &mut cache, records)
             .await
             .map_err(|e| format!("{e:#}"));
+        let batch_elapsed_us = clock.monotonic_micros().saturating_sub(batch_started_us);
         match &result {
             Ok(()) => {
                 metrics
@@ -621,13 +625,22 @@ async fn audit_worker(
                 metrics.failed.fetch_add(1, Ordering::Relaxed);
             }
         }
+        let batch_size = batch.len();
         for job in batch {
             let _ = metrics
                 .queued
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                     Some(n.saturating_sub(1))
                 });
-            let _ = job.ack.send(result.clone());
+            if job.ack.send(result.clone()).is_err() {
+                tracing::warn!(
+                    batch_size,
+                    before_batch_us = batch_started_us.saturating_sub(job.audit_started_us),
+                    batch_elapsed_us,
+                    persisted = result.is_ok(),
+                    "audit acknowledgement receiver closed before worker reply"
+                );
+            }
         }
     }
 }
@@ -651,6 +664,7 @@ async fn persist_audit_with(st: &AppState, rec: QueryRecord, deadline: Duration)
     let job = AuditJob {
         rec: rec.clone(),
         ack: ack_tx,
+        audit_started_us: started,
     };
     st.audit.queued.fetch_add(1, Ordering::Relaxed);
 
@@ -1635,8 +1649,16 @@ pub async fn serve_with_clock(
         let audit_store = query_store.clone();
         let audit_table = table.clone();
         let audit_metrics = audit_metrics.clone();
+        let audit_clock = clock.clone();
         tokio::spawn(async move {
-            audit_worker(audit_store, audit_table, audit_rx, audit_metrics).await;
+            audit_worker(
+                audit_store,
+                audit_table,
+                audit_clock,
+                audit_rx,
+                audit_metrics,
+            )
+            .await;
         })
     };
 
@@ -4209,7 +4231,13 @@ mod tests {
         let s: Store = Arc::new(object_store::memory::InMemory::new());
         let metrics = Arc::new(AuditMetrics::default());
         let (tx, rx) = tokio::sync::mpsc::channel(8);
-        let handle = tokio::spawn(audit_worker(s.clone(), "t".into(), rx, metrics.clone()));
+        let handle = tokio::spawn(audit_worker(
+            s.clone(),
+            "t".into(),
+            Arc::new(verdigris_core::clock::SimClock::new(0)),
+            rx,
+            metrics.clone(),
+        ));
 
         let mut acks = Vec::new();
         for i in 0..20 {
@@ -4217,6 +4245,7 @@ mod tests {
             tx.send(AuditJob {
                 rec: audit_rec(i),
                 ack,
+                audit_started_us: 0,
             })
             .await
             .unwrap();
@@ -4363,6 +4392,7 @@ mod tests {
         tx.try_send(AuditJob {
             rec: audit_rec(99),
             ack,
+            audit_started_us: st.clock.monotonic_micros(),
         })
         .unwrap();
         persist_audit_with(&st, audit_rec(1), Duration::from_millis(20)).await;
