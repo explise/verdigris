@@ -113,6 +113,11 @@ if [[ -n "$pilot" ]]; then
   docker inspect --format 'OOMKilled={{.State.OOMKilled}} restarts={{.RestartCount}}' "$vdg" > "$OUT/vdg-state.txt"
 fi
 profile=(python3 -B bench/compare/logs/profile.py --seed-report "$OUT/seed.json")
+if [[ "${RECENT_CONTINUATION:-0}" == 1 ]]; then
+  "${profile[@]}" --port "$port" --recent-continuation --iterations "$ITERATIONS" \
+    --warmup "$WARMUP" --out "$OUT/recent-continuation.json"
+  exit
+fi
 "${profile[@]}" --port "$port" --iterations "$ITERATIONS" --warmup "$WARMUP" \
   "${profile_args[@]}" --out "$OUT/warm.json"
 if [[ -n "$pilot" ]]; then
