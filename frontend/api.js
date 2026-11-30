@@ -145,6 +145,7 @@
       return {
         ingestRate: series(48, 1180, 320, 160),         // events/s
         errorRate: series(48, 6.1, 3.2, 1.6),           // %
+        p99Source: "demo", serviceLatency: null,
         p99: series(48, 1240, 480, 220),                // ms
         volumeByService: SERVICES.map((s, i) => ({ name: s, gb: +(2 + rnd() * 9).toFixed(1) })),
         tiles: {

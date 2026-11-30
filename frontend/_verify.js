@@ -46,6 +46,16 @@ for (const f of ["api.js", "charts.js", "pages.js"]) {
       else console.log(`✓  ${k} (${html.length} chars)`);
     } catch (e) { console.log(`✗  ${k}: ${e.message}`); fail++; }
   }
+  const api = sandbox.window.VApi;
+  const demo = await api.metrics();
+  api.metrics = async () => ({
+    ...demo, p99: null, p99Source: "unavailable", tiles: { ...demo.tiles, p99: null },
+    serviceLatency: { samples: 100, p99UpperMs: 10, overflowAboveMs: 10000 },
+  });
+  const live = await P.dashboards.render({});
+  if (!live.includes("No measured log-event duration.") || !live.includes("≤ 10 ms")) {
+    console.error("Dashboard failed to distinguish log and HTTP latency"); fail++;
+  }
   console.log(fail ? `\n${fail} page(s) need attention` : "\nAll pages render clean.");
   process.exit(fail ? 1 : 0);
 })();
