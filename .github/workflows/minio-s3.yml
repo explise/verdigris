@@ -39,6 +39,41 @@ jobs:
           printf 'VERDIGRIS_S3_ENDPOINT=%s\n' "$endpoint" >> "$GITHUB_ENV"
       - name: Verify conditional writes and concurrent committed rows
         run: cargo test --locked -p verdigris-ingest --test minio_s3 -- --include-ignored
+      - name: Verify deep inventory against a disposable MinIO table
+        env:
+          AWS_ACCESS_KEY_ID: ${{ env.VERDIGRIS_S3_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ env.VERDIGRIS_S3_SECRET_KEY }}
+        run: |
+          set -eu
+          config="$RUNNER_TEMP/deep-check.toml"
+          report="$RUNNER_TEMP/deep-check.json"
+          table=issue-30/deep-check
+          cat > "$config" <<EOF
+          [storage]
+          backend = "s3"
+          bucket = "$VERDIGRIS_S3_BUCKET"
+          region = "us-east-1"
+          endpoint = "$VERDIGRIS_S3_ENDPOINT"
+          allow_http = true
+          EOF
+          cargo build --locked -p vdg
+          vdg() { target/debug/vdg --config "$config" "$@"; }
+          mc() {
+            docker run --rm --network host \
+              -e "MC_HOST_local=http://$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY@${VERDIGRIS_S3_ENDPOINT#http://}" \
+              cgr.dev/chainguard/minio-client@sha256:36ac7ab6d181f259ab62defe0bb55ad1dbf89b152f0b8f49b1c63049374d812f "$@"
+          }
+          vdg ingest --table "$table" --generate 120 --max-rows 10
+          vdg check --deep --table "$table" > "$report"
+          jq -e '.live_files > 0 and .unreferenced.count == 0' "$report"
+          broken=$(mc cat "local/$VERDIGRIS_S3_BUCKET/$table/_metadata/manifest.json" | jq -er '.files[0].path')
+          [[ "$broken" == "$table/"* ]]
+          mc rm "local/$VERDIGRIS_S3_BUCKET/$broken"
+          if vdg check --deep --table "$table" > "$report"; then
+            echo 'deep inventory accepted a missing live object' >&2
+            exit 1
+          fi
+          jq -e --arg path "$broken" '.missing_live.count == 1 and .missing_live.examples == [$path]' "$report"
       - name: Stop the fixture
         if: always()
         run: docker rm -f "$CAS_CONTAINER" >/dev/null || true

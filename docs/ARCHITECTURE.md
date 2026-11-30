@@ -101,6 +101,17 @@ above, which is enough to drive:
 - **tier accounting** for the storage and cost pages;
 - **compaction bookkeeping** (which files are small, which generation).
 
+Run `vdg check --deep --table logs` for a read-only inventory of a table
+prefix. It compares the listed object sizes and paths with the manifest,
+reports live and retired files, and exits unsuccessfully on missing live files,
+size mismatches, conflicting descriptors, or unreferenced objects. Counts
+include all findings, with up to 20 examples per category. The checker reads
+the manifest twice and lists object metadata. It leaves Parquet payloads
+unread. A concurrent manifest change invalidates the result. Quiesce writers
+before investigating unreferenced files, since staged uploads precede their
+manifest commit. A missing retired object can be normal while a sweeper
+finishes its metadata update.
+
 Real Iceberg (snapshots, partitions, concurrent-commit safety) is the future replacement.
 
 ## The read path (query in place)
