@@ -12,8 +12,11 @@ by simulating the system deterministically in a single thread in logical time.
 Verdigris is architected so its **control plane is a deterministic, sans-I/O core**
 whose every source of nondeterminism (clock, storage, randomness, task scheduling)
 is injected through a swappable seam. In production the seams are backed by real
-implementations; in tests they are backed by a deterministic simulator
-([madsim](https://github.com/madsim-rs/madsim)) plus our own in-process fakes.
+implementations. The current test harness uses an in-process SimClock, seeded
+inputs and SimObjectStore on Tokio. The serve tests drive a production
+compaction tick in logical time and compare ordered ingest, merge and SQL result
+transcripts across runs. This checks observable results for that scenario.
+Controlling every task interleaving remains an open part of #31.
 
 Prior art: RisingWave, a distributed SQL DB, runs its whole suite this way under
 madsim (full round ~2 min vs ~8 min e2e). FoundationDB, TigerBeetle, and Antithesis
@@ -56,7 +59,7 @@ scale; the `ModeledExecutor` still carries trillion-scale timing. So we keep the
 between orchestrator and executor regardless:
 
 ```
-  ┌──────────── deterministic core — madsim simulates ALL of this ─────────────┐
+  ┌──────────── deterministic core — target simulation boundary ─────────────┐
   │  ingest batching · compaction scheduler · tiering state machine · Glacier   │
   │  restore workflow · Iceberg catalog/planner · cost estimator · scan fan-out │
   └─────────────────────────────────┬───────────────────────────────────────────┘
@@ -94,7 +97,7 @@ instead of calibration** — the sim is only as truthful as the latency model fe
 | Seam | Prod impl | Sim impl |
 |---|---|---|
 | `ObjectStore` (use `object_store` crate's trait) | `AmazonS3` | `SimObjectStore` — in-memory, modeled latency off the sim clock, injected faults, **storage-class + Glacier-restore semantics** |
-| `Clock` | real time | madsim logical time |
+| `Clock` | real time | SimClock logical time |
 | `ScanExecutor` | `DataFusionExecutor` (feature-gated) | `ModeledExecutor` |
 | `Rng` | OS entropy | seeded; one seed reproduces an entire run |
 
