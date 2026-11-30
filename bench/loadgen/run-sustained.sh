@@ -22,7 +22,7 @@ mkdir -p "$out"
 minio_image=cgr.dev/chainguard/minio@sha256:634c989a2f1029162fc2676c263caa181213b9410449968532f750a6fb77532d
 mc=cgr.dev/chainguard/minio-client@sha256:36ac7ab6d181f259ab62defe0bb55ad1dbf89b152f0b8f49b1c63049374d812f
 busybox=busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
-nonce="vdg-sustained-$(python3 -u -c 'import uuid; print(uuid.uuid4().hex[:12])')"
+nonce="vdg-sustained-$(python3 -c 'import uuid; print(uuid.uuid4().hex[:12])')"
 net=
 vol=
 minio=
@@ -64,7 +64,7 @@ done
 printf 'fixture preflight\n' | mc_run pipe local/verdigris/_benchmark_probe
 mc_run rm local/verdigris/_benchmark_probe
 project_put_trace() {
-  python3 -c '
+  python3 -u -c '
 import json
 import sys
 
