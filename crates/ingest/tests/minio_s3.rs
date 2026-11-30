@@ -509,3 +509,98 @@ async fn losing_compaction_cannot_overwrite_the_winning_bin() {
         }
     }
 }
+
+/// Exercise the split publish API: a writer may already have uploaded its bytes
+/// when a different process compacts, and that writer can resume afterwards.
+async fn replay_across_reclamation(store: Store, table: &str) {
+    let writer = Ingestor::new(store.clone(), table);
+    let maintainer = Ingestor::new(store.clone(), table);
+    let routing = RoutingConfig::default();
+    let policy = BatchPolicy::default();
+    for service in ["alpha", "beta"] {
+        writer
+            .ingest(records(service, 8), &routing, policy)
+            .await
+            .unwrap();
+    }
+    let replay = writer
+        .write_batches(records("alpha", 8), &routing, policy)
+        .await
+        .unwrap();
+    assert_eq!(replay.len(), 1);
+    let expected = store
+        .get(&ObjPath::from(replay[0].path.clone()))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    maintainer.compact(u64::MAX).await.unwrap();
+    assert!(maintainer
+        .load_manifest()
+        .await
+        .unwrap()
+        .retired
+        .iter()
+        .any(|f| f.path == replay[0].path));
+
+    writer.commit_files(&replay).await.unwrap();
+    // A restarted sweeper can drain all tombstones, independently of writer locks.
+    let restarted = Ingestor::new(store.clone(), table);
+    restarted.reclaim_retired(0).await.unwrap();
+    let manifest = restarted.load_manifest().await.unwrap();
+    assert_eq!(manifest.total_rows(), 24);
+    let live = manifest.files.iter().find(|f| f.is_ingest_part()).unwrap();
+    let bytes = store
+        .get(&ObjPath::from(live.path.clone()))
+        .await
+        .expect("reclamation deleted the republished live Parquet file")
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(bytes, expected);
+    for file in &manifest.files {
+        store.head(&ObjPath::from(file.path.clone())).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn republished_part_survives_reclamation_in_memory() {
+    replay_across_reclamation(
+        std::sync::Arc::new(object_store::memory::InMemory::new()),
+        "replay",
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs a live S3-compatible endpoint: CI-only lane"]
+async fn republished_part_survives_minio_reclamation() {
+    const TABLE: &str = "issue-59/replay";
+    let store = s3_store();
+    reset(&store, TABLE).await;
+    replay_across_reclamation(store, TABLE).await;
+}
+
+#[tokio::test]
+async fn cached_upload_layout_does_not_read_the_manifest_per_batch() {
+    use verdigris_ingest::phases::{IngestPhase, IngestPhaseMetrics};
+    let store: Store = std::sync::Arc::new(object_store::memory::InMemory::new());
+    let phases = std::sync::Arc::new(IngestPhaseMetrics::default());
+    let writer = Ingestor::new(store, "reads").with_phase_metrics(phases.clone());
+    let routing = RoutingConfig::default();
+    let policy = BatchPolicy::default();
+    for i in 0..4 {
+        writer
+            .ingest(records(&format!("service-{i}"), 8), &routing, policy)
+            .await
+            .unwrap();
+    }
+    // Four publication reads plus the single cold read that initializes upload placement.
+    assert_eq!(phases.totals(IngestPhase::ManifestRead).2, 5);
+    writer
+        .write_batches(records("later", 8), &routing, policy)
+        .await
+        .unwrap();
+    assert_eq!(phases.totals(IngestPhase::ManifestRead).2, 5);
+}

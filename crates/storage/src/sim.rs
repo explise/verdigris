@@ -38,6 +38,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
+use futures::StreamExt;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
@@ -325,6 +326,13 @@ impl ObjectStore for SimObjectStore {
         &self,
         locations: BoxStream<'static, OsResult<Path>>,
     ) -> BoxStream<'static, OsResult<Path>> {
+        // One roll per submitted delete request. A failed bulk request yields
+        // an error for each input and leaves the underlying bytes in place.
+        if self.rolled_fault() {
+            return locations
+                .map(|location| location.and_then(|_| Err(Self::fault("delete"))))
+                .boxed();
+        }
         // Byte deletion delegates to inner; class metadata for deleted keys is
         // left to be overwritten on any future put (stale entries are inert).
         self.inner.delete_stream(locations)

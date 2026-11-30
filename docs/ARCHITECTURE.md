@@ -169,9 +169,20 @@ money on Glacier's per-object metadata tax. Compaction is **core, not optional**
 (100 MB–1 GB) and rewrites the manifest. Output keys are content-addressed
 (`c<gen>-<seq>-<digest>.parquet`), so concurrent attempts that observed the same generation
 cannot overwrite the file the winning manifest references. Old files move to the manifest's
-`retired` list and stay readable for `compaction.retired_grace_secs` (default 1 h) before
-reclamation, so a query that loaded the previous manifest can finish instead of hitting
-`NotFound` mid-scan. It is deterministic and idempotent.
+`retired` list. The reclaimer uses `compaction.retired_grace_secs` (default 1 h).
+A reader or tail cursor that keeps a snapshot beyond this grace can still lose
+access to an old file ([#59](https://github.com/explise/verdigris/issues/59)).
+
+New ingest parts live under `<table>/<tier>/g<compaction_gen>/part-<digest>.parquet`.
+Each writer process reads the upload layout once at first use and refreshes it
+from the manifest reads already required for publication. A compaction racing
+a staged upload can cause an object copy into the current generation. If the
+source has already expired the write fails before acknowledgement and the
+client can send the payload again. An exact replay of a still-live part retains
+that part's existing path. Readers continue to resolve older flat paths from
+the manifest. Drain old writer and compactor processes before enabling writes
+with this layout, including outstanding CLI commands. Older binaries can still
+publish flat paths and delete objects using the earlier retirement protocol.
 
 In the scheduled background path, compaction prepares replacement Parquet
 outside the ingest commit lock. It then publishes against the current manifest

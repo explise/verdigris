@@ -103,6 +103,7 @@ struct AppState {
     /// concurrency still needs Iceberg commits — a known, documented gap.
     ingest_lock: Arc<tokio::sync::Mutex<()>>,
     ingest_phases: Option<Arc<IngestPhaseMetrics>>,
+    ingest_writer: Arc<verdigris_ingest::Ingestor>,
     /// Serializes writes to the alerts doc — a scheduler tick and a concurrent
     /// create/delete must not clobber each other's read-modify-write.
     alerts_lock: Arc<tokio::sync::Mutex<()>>,
@@ -1811,15 +1812,23 @@ pub async fn serve_with_clock(
         None => VecDeque::new(),
     };
 
+    let ingest_phases = cfg
+        .ingest
+        .profile_phases
+        .then(|| Arc::new(IngestPhaseMetrics::default()));
+    let mut writer = verdigris_ingest::Ingestor::new(query_store.clone(), table.as_str())
+        .with_clock(clock.clone())
+        .with_minute_summaries(cfg.ingest.minute_summaries);
+    if let Some(phases) = &ingest_phases {
+        writer = writer.with_phase_metrics(phases.clone());
+    }
     let state = AppState {
         dashboard_cache: cfg
             .query
             .dashboard_snapshot_cache
             .then(|| Arc::new(DashboardCache::default())),
-        ingest_phases: cfg
-            .ingest
-            .profile_phases
-            .then(|| Arc::new(IngestPhaseMetrics::default())),
+        ingest_phases,
+        ingest_writer: Arc::new(writer),
         cfg: Arc::new(cfg),
         table: Arc::new(table),
         ingest_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -2864,13 +2873,7 @@ async fn ingest_write_then_commit(
     st: &AppState,
     records: Vec<LogRecord>,
 ) -> Result<Vec<verdigris_core::manifest::DataFile>, AppError> {
-    let mut ingestor = verdigris_ingest::Ingestor::new(store(st)?, st.table.as_str())
-        .with_minute_summaries(st.cfg.ingest.minute_summaries);
-    if let Some(metrics) = &st.ingest_phases {
-        ingestor = ingestor
-            .with_clock(st.clock.clone())
-            .with_phase_metrics(metrics.clone());
-    }
+    let ingestor = &st.ingest_writer;
     let written = ingestor
         .write_batches(records, &st.cfg.routing, st.cfg.ingest.batch_policy())
         .await?;
@@ -4379,6 +4382,7 @@ mod tests {
             table: Arc::new("t".into()),
             ingest_lock: Arc::new(tokio::sync::Mutex::new(())),
             ingest_phases: None,
+            ingest_writer: Arc::new(verdigris_ingest::Ingestor::new(store.clone(), "t")),
             alerts_lock: Arc::new(tokio::sync::Mutex::new(())),
             alert_seq: Arc::new(AtomicU64::new(0)),
             audit_replica: Arc::from("test-replica"),
