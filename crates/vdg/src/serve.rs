@@ -1637,6 +1637,37 @@ pub async fn serve(
     .await
 }
 
+// The benchmark server uses a process-lifetime executor so asynchronous
+// shutdown never drops a Tokio runtime from inside another runtime.
+fn minio_benchmark_io(
+    cfg: &verdigris_core::config::StorageConfig,
+) -> anyhow::Result<Option<tokio::runtime::Handle>> {
+    use verdigris_core::config::StorageConfig;
+
+    if std::env::var("VDG_BENCH_ISOLATE_S3_IO").as_deref() != Ok("1") {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        matches!(cfg, StorageConfig::S3 { endpoint: Some(endpoint), .. }
+            if endpoint == "http://minio:9000"),
+        "VDG_BENCH_ISOLATE_S3_IO requires the http://minio:9000 benchmark fixture"
+    );
+
+    static IO_RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    if IO_RUNTIME.get().is_none() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("vdg-bench-s3-io")
+            .enable_all()
+            .build()
+            .context("building benchmark I/O runtime")?;
+        if let Err(unused) = IO_RUNTIME.set(runtime) {
+            unused.shutdown_background();
+        }
+    }
+    Ok(IO_RUNTIME.get().map(|runtime| runtime.handle().clone()))
+}
+
 /// `serve` with the `Clock` seam supplied by the caller.
 ///
 /// This is the injection point ADR-001 requires: production passes `RealClock`,
@@ -1674,7 +1705,9 @@ pub async fn serve_with_clock(
     // One object-store client and one bounded query cache for the process.
     // Building either per request pays TLS/client setup and re-reads Parquet
     // footers that cannot have changed (files are immutable).
-    let query_store = verdigris_storage::build(&cfg.storage).context("building object store")?;
+    let s3_io = minio_benchmark_io(&cfg.storage)?;
+    let query_store = verdigris_storage::build_with_s3_io(&cfg.storage, s3_io)
+        .context("building object store")?;
     let query_cache = Arc::new(QueryCache::from_config(&cfg.query));
     let admission = Arc::new(Admission::new(
         cfg.query.max_concurrent,
