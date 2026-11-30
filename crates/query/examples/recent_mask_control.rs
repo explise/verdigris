@@ -1,4 +1,4 @@
-//! Benchmark-only lower bound for a native executor with a known exact cutoff.
+//! Benchmark-only known-cutoff and adaptive native scan comparisons.
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use anyhow::{ensure, Context};
@@ -57,16 +57,36 @@ async fn main() -> anyhow::Result<()> {
             file.row_groups = Some(groups.into_iter().map(|(_, keep)| keep).collect());
         }
         ensure!(by_file.is_empty(), "bounds outside committed snapshot");
-        let sql = format!("SELECT ts, level, service, status, message, trace_id, attrs_json FROM bench WHERE service = 'checkout' AND level = 'ERROR'{predicate} ORDER BY ts DESC LIMIT 200");
+        let sql = format!("SELECT ts, CAST(ts AS BIGINT) AS ts_ms, level, service, status, message, trace_id, attrs_json FROM bench WHERE service = 'checkout' AND level = 'ERROR'{predicate} ORDER BY ts DESC LIMIT 200");
         let caches = [QueryCache::new(64 * 1024 * 1024), QueryCache::new(64 * 1024 * 1024)];
         let expected = query_table_json_cached(store.clone(), "bench", &full, &sql, &limits, Some(&caches[0])).await?;
         ensure!(expected.len() == 200, "incomplete fixture query");
         let arms = [&full, &masked];
-        let mut samples = [Vec::new(), Vec::new()];
+        let mut ordered_groups = Vec::with_capacity(groups.len());
+        for group in groups {
+            let key = group["file"].as_str().context("missing group file")?;
+            let index = full.iter().position(|file| file.path == key).context("unknown file")?;
+            let ordinal = group["group"].as_u64().context("missing group index")? as usize;
+            let max_ts = group["max_ts"].as_i64().unwrap_or(i64::MAX);
+            ordered_groups.push((max_ts, index, ordinal));
+        }
+        ordered_groups.sort_unstable_by(|a, b| b.cmp(a));
+        let adaptive_cache = QueryCache::new(64 * 1024 * 1024);
+        let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+        let mut visited = 0;
+        let mut waves = 0;
         for trial in 0..110 {
-            for arm in [trial % 2, 1 - trial % 2] {
+            for arm in (0..3).map(|i| (trial + i) % 3) {
                 let started = Instant::now();
-                let rows = query_table_json_cached(store.clone(), "bench", arms[arm], &sql, &limits, Some(&caches[arm])).await?;
+                let rows = if arm == 2 {
+                    let (rows, groups, scans) =
+                        adaptive_scan(store.clone(), &masked, &ordered_groups, &sql, &limits, &adaptive_cache).await?;
+                    visited = groups;
+                    waves = scans;
+                    rows
+                } else {
+                    query_table_json_cached(store.clone(), "bench", arms[arm], &sql, &limits, Some(&caches[arm])).await?
+                };
                 let elapsed = started.elapsed().as_secs_f64() * 1000.0;
                 ensure!(rows == expected, "different rows in {case}, arm {arm}");
                 if trial >= 10 {
@@ -82,9 +102,13 @@ async fn main() -> anyhow::Result<()> {
             reads.push(profile.finish());
             samples[arm].sort_by(f64::total_cmp);
         }
+        samples[2].sort_by(f64::total_cmp);
         result.insert(case.to_string(), json!({
             "baseline_p95_ms": samples[0][94],
             "mask_p95_ms": samples[1][94],
+            "adaptive_p95_ms": samples[2][94],
+            "adaptive_groups": visited,
+            "adaptive_waves": waves,
             "baseline_read_profile": reads[0],
             "mask_read_profile": reads[1],
             "sorted_samples_ms": samples,
@@ -93,4 +117,57 @@ async fn main() -> anyhow::Result<()> {
     }
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
+}
+
+async fn adaptive_scan(
+    store: Arc<dyn ObjectStore>,
+    shape: &[IndexedFile],
+    groups: &[(i64, usize, usize)],
+    sql: &str,
+    limits: &QueryLimits,
+    cache: &QueryCache,
+) -> anyhow::Result<(Vec<Value>, usize, usize)> {
+    let mut best = Vec::new();
+    let mut visited = 0;
+    let mut waves = 0;
+    let mut width = 4;
+    while visited < groups.len() {
+        let end = (visited + width).min(groups.len());
+        let mut masks = shape.to_vec();
+        for file in &mut masks {
+            file.row_groups
+                .as_mut()
+                .context("missing mask shape")?
+                .fill(false);
+        }
+        for &(_, file, group) in &groups[visited..end] {
+            masks[file].row_groups.as_mut().context("missing mask")?[group] = true;
+        }
+        let rows =
+            query_table_json_cached(store.clone(), "bench", &masks, sql, limits, Some(cache))
+                .await?;
+        for row in rows {
+            let stamp = row["ts_ms"]
+                .as_i64()
+                .context("fixture requires integer milliseconds")?;
+            best.push((stamp, row));
+        }
+        best.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        ensure!(
+            best.windows(2).all(|w| w[0].0 != w[1].0),
+            "fixture requires distinct timestamps"
+        );
+        best.truncate(200);
+        visited = end;
+        waves += 1;
+        if best.len() == 200 && groups.get(visited).is_none_or(|next| next.0 < best[199].0) {
+            break;
+        }
+        width = (width * 2).min(16);
+    }
+    Ok((
+        best.into_iter().map(|(_, row)| row).collect(),
+        visited,
+        waves,
+    ))
 }
