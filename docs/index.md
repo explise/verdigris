@@ -93,23 +93,67 @@ description: Query logs in your own S3 bucket. Store events as Parquet, query th
 
 </div>
 <div class="engine">
-<div class="controls" role="group" aria-label="Choose an engine stage">
-<button type="button" aria-controls="diagram" aria-pressed="true" data-stage="ingest"><span>01</span> Ingest events</button>
-<button type="button" aria-controls="diagram" aria-pressed="false" data-stage="store"><span>02</span> Write Parquet to S3</button>
-<button type="button" aria-controls="diagram" aria-pressed="false" data-stage="query"><span>03</span> Query in place</button>
+<div class="controls" role="group" aria-label="Choose an engine stage" hidden>
+  <button type="button" aria-controls="ingest-figure" aria-pressed="true" data-stage="ingest"><span>01</span> Ingest events</button>
+  <button type="button" aria-controls="store-figure" aria-pressed="false" data-stage="store"><span>02</span> Write Parquet to S3</button>
+  <button type="button" aria-controls="query-figure" aria-pressed="false" data-stage="query"><span>03</span> Query in place</button>
 </div>
-<figure id="diagram" aria-live="polite">
-<figcaption id="description">Point your collectors at the Verdigris instance you run. It accepts HTTP or OTLP events and batches them by storage tier.</figcaption>
-<div class="ownership-boundary">
-  <span class="boundary-label">Your environment</span>
-  <ol class="data-route" aria-label="Data path">
-    <li>Your collectors</li><li>Verdigris ingest</li><li>Incoming batch</li>
-  </ol>
+<div class="engine-figures">
+  <figure class="engine-figure" id="ingest-figure">
+    <div class="figure-canvas">
+      <div class="figure-label">Your deployment</div>
+      <div class="ingest-diagram">
+        <ul class="collector-stack" aria-label="Sample log sources">
+          <li><span class="event-dot"></span> API gateway</li>
+          <li><span class="event-dot event-dot--error"></span> Checkout</li>
+          <li><span class="event-dot event-dot--warn"></span> Worker</li>
+        </ul>
+        <div class="join-lines" aria-hidden="true"><i></i><i></i><i></i></div>
+        <div class="diagram-node ingest-node">
+          <img src="assets/logo.svg" width="38" height="38" alt="">
+          <strong>Verdigris ingest</strong>
+          <small>HTTP / OTLP</small>
+        </div>
+      </div>
+    </div>
+    <figcaption><strong>Collect in your environment.</strong> Your collectors send events to the Verdigris instance you run.</figcaption>
+  </figure>
+  <figure class="engine-figure" id="store-figure">
+    <div class="figure-canvas">
+      <div class="figure-label">Your deployment</div>
+      <div class="store-diagram">
+        <div class="diagram-node writer-node"><strong>Ingest writer</strong><small>Encode + commit</small></div>
+        <span class="diagram-arrow" aria-hidden="true">→</span>
+        <div class="diagram-node bucket-node">
+          <div class="bucket-title"><strong>Your S3 bucket</strong><small>s3://example-logs/</small></div>
+          <ul aria-label="Illustrative objects">
+            <li><i aria-hidden="true"></i><code>hot/checkout.parquet</code></li>
+            <li><i aria-hidden="true"></i><code>warm/gateway.parquet</code></li>
+            <li><i aria-hidden="true"></i><code>Manifest</code></li>
+          </ul>
+        </div>
+      </div>
+    </div>
+    <figcaption><strong>Keep the files in your bucket.</strong> Your S3 policies govern access and retention for Parquet and its manifest.</figcaption>
+  </figure>
+  <figure class="engine-figure" id="query-figure">
+    <div class="figure-canvas">
+      <div class="figure-label">Your deployment</div>
+      <ol class="query-route" aria-label="Query path">
+        <li>Your S3 bucket</li><li>Verdigris query</li><li>Your client</li>
+      </ol>
+      <div class="diagram-node result-node">
+        <pre><code>SELECT ts, message FROM logs
+WHERE level = 'ERROR'</code></pre>
+        <table aria-label="Example checkout results">
+          <thead><tr><th scope="col">Time (UTC)</th><th scope="col">Message</th></tr></thead>
+          <tbody><tr><td>14:07:02</td><td>payment timeout</td></tr><tr><td>14:07:05</td><td>payment expired</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+    <figcaption><strong>Query files in place.</strong> Verdigris reads the selected Parquet files and sends the matching rows to your client.</figcaption>
+  </figure>
 </div>
-<div class="artifact"><div class="artifact-title" id="artifact-title">Incoming events</div><pre id="data">14:07:01  gateway   INFO   request received
-14:07:02  checkout  ERROR  payment timeout
-14:07:05  checkout  ERROR  payment expired</pre></div>
-</figure>
 </div>
 </section>
 <section class="benchmarks" aria-labelledby="benchmark-title">
