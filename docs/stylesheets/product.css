@@ -248,7 +248,7 @@ footer { border-top: 1px solid var(--rule); padding-block: 18px }
   transform: rotate(45deg);
 }
 .ingest-node, .writer-node { display: grid; justify-items: center; text-align: center; gap: 4px; padding: 10px 5px }
-.store-diagram { grid-template-columns: minmax(0, .82fr) 35px minmax(0, 1.4fr) }
+.store-diagram { grid-template-columns: minmax(0, .82fr) clamp(35px, 5vw, 66px) minmax(0, 1.4fr) }
 .diagram-arrow { text-align: center; color: #47694c }
 .bucket-title { display: grid; gap: 4px; padding: 9px; background: #e2e9df }
 .bucket-node ul { list-style: none; padding: 0; margin: 0 }
@@ -278,3 +278,36 @@ footer { border-top: 1px solid var(--rule); padding-block: 18px }
   .store-diagram { grid-template-columns: minmax(0, .9fr) 21px minmax(0, 1.5fr) }
 }
 .controls[hidden] + .engine-figures { grid-column: 1 / -1; border-inline-start: 0 }
+
+.figure-canvas { position: relative }
+.flow-marker {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  left: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  opacity: 0;
+  background: #577e60;
+  pointer-events: none;
+}
+.flow-marker[data-color="red"] { background: #ad6257 }
+.flow-marker[data-color="amber"] { background: #a57d42 }
+.flow-marker[data-kind="file"] {
+  width: 7px;
+  height: 9px;
+  border: 1px solid #577e60;
+  border-radius: 1px;
+  background: var(--paper);
+}
+@media (prefers-reduced-motion: reduce) {
+  .flow-marker { display: none }
+}
+.flow-highlight {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+  box-shadow: inset 0 0 0 1px #719679;
+  background: #8cae8a24;
+}
