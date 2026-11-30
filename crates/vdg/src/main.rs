@@ -2,6 +2,7 @@
 //! real world (real clock, real object store). Everything nondeterministic lives
 //! at this layer; the crates below it stay simulation-friendly.
 
+mod deep_check;
 #[cfg(feature = "apply")]
 mod lifecycle_apply;
 mod realclock;
@@ -39,7 +40,13 @@ enum Command {
     /// Print the resolved configuration.
     Config,
     /// Verify the configured storage backend by round-tripping a probe object.
-    Check,
+    Check {
+        /// Inventory the table's manifest, live and retired objects without writing.
+        #[arg(long)]
+        deep: bool,
+        #[arg(long, requires = "deep")]
+        table: Option<String>,
+    },
     /// Ingest logs: encode to Parquet and write to the configured store, then
     /// update the table manifest. Use `--generate N` for synthetic logs or
     /// `--from <file.ndjson>` for real ones (one JSON log per line).
@@ -212,7 +219,16 @@ async fn main() -> anyhow::Result<()> {
             let text = toml::to_string_pretty(&cfg).context("serializing config")?;
             println!("# resolved configuration\n{text}");
         }
-        Command::Check => {
+        Command::Check { deep: true, table } => {
+            let store = verdigris_storage::build(&cfg.storage)?;
+            let report = deep_check::inspect(&store, table.as_deref().unwrap_or("logs")).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            anyhow::ensure!(
+                report.clean(),
+                "object inventory has findings; see JSON report"
+            );
+        }
+        Command::Check { deep: false, .. } => {
             println!(
                 "storage backend: {}",
                 verdigris_storage::describe(&cfg.storage)
