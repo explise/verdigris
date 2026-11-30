@@ -12,7 +12,7 @@ use phases::{IngestPhase, IngestPhaseMetrics, PhaseTimer};
 pub mod schema;
 pub mod wire;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -68,6 +68,50 @@ fn content_hash(bytes: &[u8]) -> String {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{h:016x}")
+}
+
+/// The leaf remains content-addressed for cache and tail compatibility. A
+/// compaction advances the namespace before retiring any inputs. No subsequent
+/// append can publish a new reference in an older namespace.
+fn part_path(table: &str, tier: Tier, generation: u64, leaf: &str) -> String {
+    format!("{}/{}/g{generation}/{leaf}", table, tier_dir(tier))
+}
+
+/// Accept the writer's original flat keys and the current generation subdirectory.
+fn staged_part<'a>(file: &'a DataFile, table: &str) -> anyhow::Result<(&'a str, Option<u64>)> {
+    anyhow::ensure!(
+        file.is_ingest_part() && file.is_immutable_key(),
+        "expected an immutable ingest part: {}",
+        file.path
+    );
+    let prefix = format!("{}/{}/", table, tier_dir(file.tier));
+    let relative = file
+        .path
+        .strip_prefix(&prefix)
+        .context("staged part belongs to another table or tier")?;
+    match relative.split_once('/') {
+        None => Ok((relative, None)),
+        Some((dir, leaf)) => {
+            let generation = dir
+                .strip_prefix('g')
+                .and_then(|n| n.parse().ok())
+                .context("invalid staged part generation")?;
+            anyhow::ensure!(
+                !leaf.contains('/') && dir == format!("g{generation}"),
+                "invalid staged part path"
+            );
+            Ok((leaf, Some(generation)))
+        }
+    }
+}
+
+fn live_parts(manifest: &Manifest) -> HashMap<(Tier, &str), &str> {
+    manifest
+        .files
+        .iter()
+        .filter(|f| f.is_ingest_part() && f.is_immutable_key())
+        .filter_map(|f| Some(((f.tier, f.path.rsplit('/').next()?), f.path.as_str())))
+        .collect()
 }
 
 fn file_from_stats(path: String, bytes: u64, tier: Tier, stats: encode::FileStats) -> DataFile {
@@ -151,10 +195,6 @@ impl Ingestor {
     pub fn with_minute_summaries(mut self, enabled: bool) -> Self {
         self.minute_summaries = enabled;
         self
-    }
-
-    fn data_path(&self, tier: Tier, hash: &str) -> String {
-        format!("{}/{}/part-{hash}.parquet", self.table, tier_dir(tier))
     }
 
     fn manifest_path(&self) -> ObjPath {
@@ -361,19 +401,9 @@ impl Ingestor {
     /// Append already-written data files to the manifest under optimistic
     /// concurrency: load → merge (skipping any path already present, so a retry or
     /// a content-hash duplicate can't double-count) → commit; retry on conflict.
-    async fn append_files(&self, files: &[DataFile]) -> anyhow::Result<()> {
-        // Sidecar first: it may run ahead of the manifest (an entry for a file
-        // not yet listed is simply never looked up), but must not lag it, or a
-        // text query could miss pruning it was entitled to.
-        let mut incoming = TrigramIndex::default();
-        for f in files {
-            if let Some(t) = &f.message_trigrams {
-                incoming.insert(f.path.clone(), t.clone());
-            }
-        }
-        {
-            let _timer = self.phase_timer(IngestPhase::TrigramMerge);
-            self.merge_trigrams(&incoming).await?;
+    async fn append_files(&self, files: &[DataFile]) -> anyhow::Result<Vec<DataFile>> {
+        if files.is_empty() {
+            return Ok(Vec::new());
         }
 
         for _ in 0..MAX_COMMIT_RETRIES {
@@ -381,26 +411,85 @@ impl Ingestor {
                 let _timer = self.phase_timer(IngestPhase::ManifestLoad);
                 self.load_manifest_versioned().await?
             };
-            let existing: HashSet<String> = manifest.files.iter().map(|f| f.path.clone()).collect();
-            let mut added = false;
-            for f in files {
-                if !existing.contains(&f.path) {
-                    manifest.add(f.clone());
-                    added = true;
+            let mut resolved = Vec::with_capacity(files.len());
+            let active = live_parts(&manifest);
+            let mut restaged = Vec::new();
+            for file in files {
+                let (leaf, generation) = staged_part(file, &self.table)?;
+                anyhow::ensure!(
+                    generation.is_none_or(|g| g <= manifest.compaction_gen),
+                    "staged part is from a future generation"
+                );
+                if let Some(&live) = active.get(&(file.tier, leaf)) {
+                    let mut existing = file.clone();
+                    existing.rebind_path(live);
+                    resolved.push(existing);
+                    continue;
+                }
+
+                let target = part_path(&self.table, file.tier, manifest.compaction_gen, leaf);
+                let mut next = file.clone();
+                if generation != Some(manifest.compaction_gen) {
+                    // A compaction won between upload and publish. Only this
+                    // namespace can become newly live in the CAS below. If a
+                    // concurrent sweep already removed the staged source, fail
+                    // before acknowledging: replaying the upload is safe.
+                    self.store
+                        .copy(
+                            &ObjPath::from(file.path.clone()),
+                            &ObjPath::from(target.clone()),
+                        )
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "restaging {} after compaction; retry ingest if the source expired",
+                                file.path
+                            )
+                        })?;
+                    next.rebind_path(&target);
+                    restaged.push(file.path.clone());
+                }
+                resolved.push(next);
+            }
+            drop(active);
+
+            let mut additions = Vec::new();
+            let mut seen: HashSet<&str> = manifest
+                .files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect();
+            for file in &resolved {
+                if seen.insert(&file.path) {
+                    additions.push(file.clone());
                 }
             }
-            if !added {
-                return Ok(()); // everything already committed (idempotent)
+            if additions.is_empty() {
+                return Ok(resolved);
             }
+            let mut incoming = TrigramIndex::default();
+            for file in &additions {
+                if let Some(t) = &file.message_trigrams {
+                    incoming.insert(file.path.clone(), t.clone());
+                }
+            }
+            {
+                let _timer = self.phase_timer(IngestPhase::TrigramMerge);
+                self.merge_trigrams(&incoming).await?;
+            }
+            manifest.files.extend(additions);
+            // Restaging a first-time upload can leave its old physical key
+            // otherwise untracked. Stale namespaces can only stay live if they
+            // already appear in this snapshot, which retire() checks.
+            manifest.retire(restaged, self.clock.now_millis());
             verdigris_core::minute::MinuteSummary::cap_manifest(&mut manifest.files);
             let outcome = {
                 let _timer = self.phase_timer(IngestPhase::ManifestCas);
                 self.commit_manifest(&manifest, base).await?
             };
             if outcome == CommitOutcome::Committed {
-                return Ok(());
+                return Ok(resolved);
             }
-            // Conflict: another writer committed; loop reloads the fresh version.
         }
         anyhow::bail!("manifest commit failed after {MAX_COMMIT_RETRIES} retries under contention")
     }
@@ -408,12 +497,22 @@ impl Ingestor {
     /// Encode one batch to Parquet and write it under a content-addressed name;
     /// returns its manifest entry. The name derives from the bytes, so concurrent
     /// writers never collide on a path.
-    async fn write_file(&self, records: &[LogRecord], tier: Tier) -> anyhow::Result<DataFile> {
+    async fn write_file(
+        &self,
+        records: &[LogRecord],
+        tier: Tier,
+        generation: u64,
+        live: &HashMap<(Tier, &str), &str>,
+    ) -> anyhow::Result<DataFile> {
         let (bytes, stats, path) = {
             let _timer = self.phase_timer(IngestPhase::Encode);
             let (bytes, stats) =
                 encode::encode_parquet_with_minute_summaries(records, self.minute_summaries)?;
-            let path = self.data_path(tier, &content_hash(&bytes));
+            let leaf = format!("part-{}.parquet", content_hash(&bytes));
+            let path = live
+                .get(&(tier, leaf.as_str()))
+                .map(|path| (*path).to_owned())
+                .unwrap_or_else(|| part_path(&self.table, tier, generation, &leaf));
             (bytes, stats, path)
         };
         let len = bytes.len() as u64;
@@ -447,14 +546,11 @@ impl Ingestor {
         policy: BatchPolicy,
     ) -> anyhow::Result<Vec<DataFile>> {
         let written = self.write_batches(records, routing, policy).await?;
-        if !written.is_empty() {
-            self.commit_files(&written).await?;
-        }
-        Ok(written)
+        self.append_files(&written).await
     }
 
-    /// Phase 1 of [`Self::ingest`]: route, batch, encode, and PUT — **without
-    /// touching the manifest**.
+    /// Phase 1 of [`Self::ingest`]: route, batch, encode, and PUT using the observed
+    /// compaction generation, without updating the manifest.
     ///
     /// Split out from the commit because this is the expensive half (measured at
     /// ~13.3 ms/MiB of ZSTD + Arrow + bloom-filter work, versus ~9 ms for a
@@ -477,6 +573,12 @@ impl Ingestor {
         routing: &RoutingConfig,
         policy: BatchPolicy,
     ) -> anyhow::Result<Vec<DataFile>> {
+        let mut records = records.into_iter().peekable();
+        if records.peek().is_none() {
+            return Ok(Vec::new());
+        }
+        let manifest = self.load_manifest().await?;
+        let live = live_parts(&manifest);
         let mut batchers = [
             Batcher::new(policy),
             Batcher::new(policy),
@@ -489,7 +591,10 @@ impl Ingestor {
             let i = tier.index();
             if batchers[i].push(record) {
                 let batch = batchers[i].take();
-                written.push(self.write_file(&batch, tier).await?);
+                written.push(
+                    self.write_file(&batch, tier, manifest.compaction_gen, &live)
+                        .await?,
+                );
             }
         }
         // Flush leftover batches in fixed hot→cold order.
@@ -497,7 +602,10 @@ impl Ingestor {
             let i = tier.index();
             if !batchers[i].is_empty() {
                 let batch = batchers[i].take();
-                written.push(self.write_file(&batch, tier).await?);
+                written.push(
+                    self.write_file(&batch, tier, manifest.compaction_gen, &live)
+                        .await?,
+                );
             }
         }
 
@@ -514,7 +622,7 @@ impl Ingestor {
     /// should hold its own lock around this call and let the CAS handle only the
     /// cross-replica case it was designed for.
     pub async fn commit_files(&self, files: &[DataFile]) -> anyhow::Result<()> {
-        self.append_files(files).await
+        self.append_files(files).await.map(|_| ())
     }
 
     /// Compaction: merge each tier's many small Parquet files into fewer files of
@@ -545,8 +653,19 @@ impl Ingestor {
         let now = self.clock.now_millis();
         for _ in 0..MAX_COMMIT_RETRIES {
             let (mut manifest, base) = self.load_manifest_versioned().await?;
+            // Old writers could leave a live part in both lists. Drop that
+            // stale retirement record without ever issuing a DELETE for it.
+            let live: HashSet<&str> = manifest.files.iter().map(|f| f.path.as_str()).collect();
+            let before = manifest.retired.len();
+            manifest.retired.retain(|r| !live.contains(r.path.as_str()));
+            let repaired = manifest.retired.len() != before;
             let expired = manifest.expired_retired(now, grace_ms);
             if expired.is_empty() {
+                if repaired
+                    && self.commit_manifest(&manifest, base).await? == CommitOutcome::Conflict
+                {
+                    continue;
+                }
                 return Ok(0);
             }
 
@@ -1624,7 +1743,16 @@ mod tests {
     async fn append_dedupes_duplicate_paths() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let ing = Ingestor::new(store, "logs");
-        let f = sample_file("logs/hot/part-x.parquet");
+        let f = ing
+            .write_batches(
+                generate::generate(1, 42, 0),
+                &RoutingConfig::default(),
+                BatchPolicy::default(),
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
         ing.append_files(std::slice::from_ref(&f)).await.unwrap();
         // Re-appending the same path (retry / content-hash duplicate) must not
         // double-count.

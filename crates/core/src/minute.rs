@@ -44,6 +44,23 @@ where
     Ok(serde_json::from_value(value).ok())
 }
 
+impl DataFile {
+    /// Update the location of an otherwise identical part after a compaction
+    /// race. Minute summaries bind their checksum to the physical path.
+    pub fn rebind_path(&mut self, path: &str) {
+        if self.path == path {
+            return;
+        }
+        let counts = self
+            .minute_summary
+            .take()
+            .filter(|s| s.validated_len(self).is_some())
+            .map(|s| s.buckets);
+        self.path = path.to_owned();
+        self.minute_summary = counts.and_then(|b| MinuteSummary::for_file(self, b));
+    }
+}
+
 impl MinuteSummary {
     pub fn for_file(file: &DataFile, buckets: Vec<MinuteCount>) -> Option<Self> {
         let mut summary = Self {
