@@ -29,6 +29,14 @@ pub type Store = Arc<dyn ObjectStore>;
 
 /// Build the configured object store.
 pub fn build(cfg: &StorageConfig) -> anyhow::Result<Store> {
+    build_with_s3_io(cfg, None)
+}
+
+/// Build the store with an optional executor for S3 HTTP requests.
+pub fn build_with_s3_io(
+    cfg: &StorageConfig,
+    s3_io: Option<tokio::runtime::Handle>,
+) -> anyhow::Result<Store> {
     match cfg {
         StorageConfig::Local { path } => {
             std::fs::create_dir_all(path)
@@ -64,6 +72,11 @@ pub fn build(cfg: &StorageConfig) -> anyhow::Result<Store> {
             }
             if let Some(s) = secret_access_key {
                 b = b.with_secret_access_key(s);
+            }
+            if let Some(handle) = s3_io {
+                b = b.with_http_connector(object_store::client::SpawnedReqwestConnector::new(
+                    handle,
+                ));
             }
             let s3 = b.build().context("building S3 client")?;
             Ok(Arc::new(s3))
