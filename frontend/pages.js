@@ -244,6 +244,9 @@
     title: "Dashboards", sub: "Last 1 hour",
     async render() {
       const m = await api.metrics();
+      const http = m.serviceLatency;
+      const httpP99 = !http?.samples ? "—" : http.p99UpperMs == null
+        ? `&gt; ${Number(http.overflowAboveMs)} ms` : `≤ ${Number(http.p99UpperMs)} ms`;
       const tile = (label, t, color) => `<div class="card stat">
         <div class="label">${label}</div>
         <div class="value">${t.value}<small> ${t.unit}</small></div>
@@ -254,7 +257,9 @@
           <div class="grid cols-4" style="margin-bottom:16px">
             ${tile("Ingest rate", m.tiles.ingest)}
             ${tile("Error rate", m.tiles.errors)}
-            ${tile("p99 latency", m.tiles.p99)}
+            <div class="card stat"><div class="label">Verdigris HTTP p99</div>
+              <div class="value">${httpP99}</div>
+              <div class="delta">${Number(http?.samples ?? 0)} requests · all routes since process start</div></div>
             ${tile("Stored (30d)", m.tiles.stored)}
           </div>
           <div class="grid cols-2" style="margin-bottom:16px">
@@ -262,7 +267,7 @@
             <div class="card"><div class="card-head"><h3>Error rate</h3><span class="hint">% of events</span></div>${ch.area(m.errorRate, { color: ch.C.error, max: 12 })}</div>
           </div>
           <div class="grid cols-2">
-            <div class="card"><div class="card-head"><h3>p99 latency</h3><span class="hint">ms</span></div>${ch.area(m.p99, { color: ch.C.warn, max: 2000 })}</div>
+            <div class="card"><div class="card-head"><h3>Log-event p99 latency</h3></div>${m.p99Source === "demo" && m.p99 ? ch.area(m.p99, { color: ch.C.warn, max: 2000 }) : '<div class="empty">No measured log-event duration.</div>'}</div>
             <div class="card"><div class="card-head"><h3>Log volume by service</h3><span class="hint">GB / 24h</span></div>${ch.hbars(m.volumeByService.map((s) => ({ name: s.name, value: s.gb, label: s.gb + " GB" })))}</div>
           </div>
         </div>`;

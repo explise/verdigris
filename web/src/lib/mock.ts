@@ -81,6 +81,7 @@ export const mock = {
     await wait(100);
     return {
       ingestRate: ser(120, 1180, 320, 160), errorRate: ser(120, 6.1, 3.2, 1.6), p99: ser(120, 1240, 480, 220),
+      p99Source: "demo", serviceLatency: null,
       volumeByService: SERVICES.map((s) => ({ name: s, gb: +(2 + rnd() * 9).toFixed(1) })),
       tiles: {
         ingest: { value: "1.21k", unit: "ev/s", delta: 6.4 }, errors: { value: "6.4", unit: "%", delta: 1.8 },
