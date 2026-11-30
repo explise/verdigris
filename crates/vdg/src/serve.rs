@@ -58,6 +58,7 @@ use verdigris_ingest::phases::{IngestPhase, IngestPhaseMetrics, PhaseTimer};
 use verdigris_ingest::wire::JsonLog;
 use verdigris_query::engine::{QueryCache, QueryLimits, ResultTooLarge};
 use verdigris_query::index::IndexedFile;
+use verdigris_query::serving::{DataFusionExecutor, ServingExecutor, SqlRequest};
 use verdigris_storage::Store;
 
 /// Which HTTP surface this node exposes (from `vdg serve --role`).
@@ -147,6 +148,7 @@ struct AppState {
     /// Shared, bounded Parquet metadata + schema cache. Scoped to this store and
     /// table; per-query execution memory remains isolated in the engine.
     query_cache: Arc<QueryCache>,
+    executor: Arc<dyn ServingExecutor>,
     dashboard_cache: Option<Arc<DashboardCache>>,
     /// Audit records are persisted by one background writer. Handlers enqueue a
     /// job and wait (bounded) for its acknowledgement, so a healthy store makes
@@ -1319,6 +1321,7 @@ async fn admit_alert_query(
 /// Run a rule's SQL and pull out its single numeric result — the `v` column if
 /// present, else the first numeric column of the first row.
 async fn measure(
+    executor: &dyn ServingExecutor,
     s: &Store,
     table: &str,
     files: &[IndexedFile],
@@ -1326,7 +1329,16 @@ async fn measure(
     limits: &QueryLimits,
     _permit: AdmissionPermit,
 ) -> Result<f64, AppError> {
-    let rows = verdigris_query::engine::query_table_json(s.clone(), table, files, sql, limits)
+    let rows = executor
+        .json(SqlRequest {
+            store: s.clone(),
+            table,
+            files,
+            sql,
+            limits,
+            cache: None,
+            profile: None,
+        })
         .await
         .map_err(AppError::from_query)?;
     let Some(Value::Object(row)) = rows.into_iter().next() else {
@@ -1344,6 +1356,7 @@ async fn measure(
 }
 
 struct AlertEvaluator {
+    executor: Arc<dyn ServingExecutor>,
     store: Store,
     table: Arc<String>,
     alerts_lock: Arc<tokio::sync::Mutex<()>>,
@@ -1396,7 +1409,18 @@ async fn evaluate_alert_pass(st: &AlertEvaluator) -> anyhow::Result<()> {
             )
             .await
             {
-                Ok(permit) => measure(s, table, &files, &a.rule.sql, &st.limits, permit).await,
+                Ok(permit) => {
+                    measure(
+                        st.executor.as_ref(),
+                        s,
+                        table,
+                        &files,
+                        &a.rule.sql,
+                        &st.limits,
+                        permit,
+                    )
+                    .await
+                }
                 Err(error) => Err(error),
             };
             let value = match result {
@@ -1814,6 +1838,7 @@ pub async fn serve_with_clock(
         clock,
         store: query_store,
         query_cache,
+        executor: Arc::new(DataFusionExecutor),
         audit_tx,
     };
 
@@ -1837,6 +1862,7 @@ pub async fn serve_with_clock(
         )
         .await;
         let evaluator = AlertEvaluator {
+            executor: state.executor.clone(),
             store: state.store.clone(),
             table: state.table.clone(),
             alerts_lock: state.alerts_lock.clone(),
@@ -2466,30 +2492,34 @@ async fn h_query(
         let n = rows.len();
         (Vec::new(), Value::Array(rows), n)
     } else if arrow {
-        let out = verdigris_query::engine::query_table_arrow_with_rows_profiled(
-            s.clone(),
-            st.table.as_str(),
-            &files,
-            &sql,
-            &limits(&st),
-            Some(&st.query_cache),
-            profile.as_mut(),
-        )
-        .await
-        .map_err(AppError::from_query)?;
+        let out = st
+            .executor
+            .arrow(SqlRequest {
+                store: s.clone(),
+                table: st.table.as_str(),
+                files: &files,
+                sql: &sql,
+                limits: &limits(&st),
+                cache: Some(&st.query_cache),
+                profile: profile.as_mut(),
+            })
+            .await
+            .map_err(AppError::from_query)?;
         (out.bytes, Value::Null, out.rows)
     } else {
-        let rows = verdigris_query::engine::query_table_json_profiled(
-            s.clone(),
-            st.table.as_str(),
-            &files,
-            &sql,
-            &limits(&st),
-            Some(&st.query_cache),
-            profile.as_mut(),
-        )
-        .await
-        .map_err(AppError::from_query)?;
+        let rows = st
+            .executor
+            .json(SqlRequest {
+                store: s.clone(),
+                table: st.table.as_str(),
+                files: &files,
+                sql: &sql,
+                limits: &limits(&st),
+                cache: Some(&st.query_cache),
+                profile: profile.as_mut(),
+            })
+            .await
+            .map_err(AppError::from_query)?;
         let n = rows.len();
         (Vec::new(), Value::Array(rows), n)
     };
@@ -2500,17 +2530,9 @@ async fn h_query(
     // a row count from the scan it already ran.
     let histogram = if req.histogram {
         let (min_ts, max_ts) = time_range(&m);
-        histogram(
-            &s,
-            st.table.as_str(),
-            &files,
-            min_ts,
-            max_ts,
-            &limits(&st),
-            &st.query_cache,
-        )
-        .await
-        .unwrap_or_default()
+        histogram(&st, &s, st.table.as_str(), &files, min_ts, max_ts)
+            .await
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -2673,16 +2695,7 @@ async fn h_activity(State(st): State<AppState>, Json(req): Json<ActivityReq>) ->
         Vec::new()
     } else {
         let (min_ts, max_ts) = time_range(&m);
-        histogram(
-            &s,
-            st.table.as_str(),
-            &files,
-            min_ts,
-            max_ts,
-            &limits(&st),
-            &st.query_cache,
-        )
-        .await?
+        histogram(&st, &s, st.table.as_str(), &files, min_ts, max_ts).await?
     };
     let events: i64 = histogram
         .iter()
@@ -2732,13 +2745,12 @@ fn time_range(m: &Manifest) -> (i64, i64) {
 /// Time-bucketed histogram (total vs error counts), bucketed into ~60 bins tied
 /// to the table's time range so the strip is stable across queries.
 async fn histogram(
+    st: &AppState,
     s: &Store,
     table: &str,
     files: &[IndexedFile],
     min_ts: i64,
     max_ts: i64,
-    limits: &QueryLimits,
-    cache: &QueryCache,
 ) -> anyhow::Result<Vec<Value>> {
     let range_ms = (max_ts - min_ts).max(1);
     let interval_secs = (range_ms / 60 / 1000).max(1);
@@ -2750,15 +2762,18 @@ async fn histogram(
                 count(*) FILTER (WHERE level = 'ERROR') AS errors \
          FROM {table} GROUP BY {bin} ORDER BY {bin}"
     );
-    let rows = verdigris_query::engine::query_table_json_cached(
-        s.clone(),
-        table,
-        files,
-        &sql,
-        limits,
-        Some(cache),
-    )
-    .await?;
+    let rows = st
+        .executor
+        .json(SqlRequest {
+            store: s.clone(),
+            table,
+            files,
+            sql: &sql,
+            limits: &limits(st),
+            cache: Some(&st.query_cache),
+            profile: None,
+        })
+        .await?;
     Ok(rows
         .into_iter()
         .map(|r| {
@@ -3145,19 +3160,19 @@ async fn dashboard_aggregates(
     let table = st.table.as_str();
     let sql =
         format!("SELECT service, count(*) AS n FROM {table} GROUP BY service ORDER BY n DESC");
-    let services =
-        verdigris_query::engine::query_table_json(s.clone(), table, &files, &sql, &limits(st))
-            .await;
-    let buckets = histogram(
-        s,
-        table,
-        &files,
-        span.0,
-        span.1,
-        &limits(st),
-        &st.query_cache,
-    )
-    .await;
+    let services = st
+        .executor
+        .json(SqlRequest {
+            store: s.clone(),
+            table,
+            files: &files,
+            sql: &sql,
+            limits: &limits(st),
+            cache: None,
+            profile: None,
+        })
+        .await;
+    let buckets = histogram(st, s, table, &files, span.0, span.1).await;
     if let Err(error) = &services {
         tracing::warn!(%error, "dashboard service aggregate failed");
     }
@@ -3455,6 +3470,7 @@ async fn h_alert_create(
     // background wait only applies to the scheduler.
     let permit = admit_alert_query(&st.admission, &st.cfg.query, &files, 50).await?;
     let value = measure(
+        st.executor.as_ref(),
         &s,
         st.table.as_str(),
         &files,
@@ -3541,6 +3557,7 @@ struct TailFile {
 /// published ones, so a burst across several files is drained completely and
 /// equal timestamps are ordinary data.
 struct TailCursor {
+    executor: Arc<dyn ServingExecutor>,
     /// `None` only when the configured store could not be built; the stream then
     /// stays alive with keepalives instead of failing the connection.
     store: Option<Store>,
@@ -3561,10 +3578,19 @@ struct TailCursor {
 impl TailCursor {
     async fn new(st: &AppState) -> Self {
         match store(st) {
-            Ok(s) => Self::with_store(s, st.table.as_str().to_string(), limits(st)).await,
+            Ok(s) => {
+                Self::with_store(
+                    s,
+                    st.table.as_str().to_string(),
+                    limits(st),
+                    st.executor.clone(),
+                )
+                .await
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "live tail cannot build store");
                 Self {
+                    executor: st.executor.clone(),
                     store: None,
                     table: st.table.as_str().to_string(),
                     limits: limits(st),
@@ -3577,8 +3603,14 @@ impl TailCursor {
         }
     }
 
-    async fn with_store(store: Store, table: String, limits: QueryLimits) -> Self {
+    async fn with_store(
+        store: Store,
+        table: String,
+        limits: QueryLimits,
+        executor: Arc<dyn ServingExecutor>,
+    ) -> Self {
         let mut c = Self {
+            executor,
             store: Some(store),
             table,
             limits,
@@ -3659,14 +3691,18 @@ impl TailCursor {
              FROM {} ORDER BY ts ASC",
             self.table
         );
-        let mut rows = verdigris_query::engine::query_table_json(
-            store,
-            &self.table,
-            &files,
-            &sql,
-            &self.limits,
-        )
-        .await?;
+        let mut rows = self
+            .executor
+            .json(SqlRequest {
+                store,
+                table: &self.table,
+                files: &files,
+                sql: &sql,
+                limits: &self.limits,
+                cache: None,
+                profile: None,
+            })
+            .await?;
         for r in &mut rows {
             // Drop the internal helper column so the emitted contract is clean.
             if let Some(obj) = r.as_object_mut() {
@@ -3803,8 +3839,13 @@ mod tests {
 
         // Baseline before any data: a fresh connection streams only what arrives
         // after it connects.
-        let mut tail =
-            TailCursor::with_store(store.clone(), "logs".into(), QueryLimits::default()).await;
+        let mut tail = TailCursor::with_store(
+            store.clone(),
+            "logs".into(),
+            QueryLimits::default(),
+            Arc::new(DataFusionExecutor),
+        )
+        .await;
 
         // 250 rows that all share one millisecond, rolled into three files. The
         // old `ts > last_ts` watermark returned at most the first 100 and then
@@ -3871,7 +3912,13 @@ mod tests {
             .unwrap();
         }
 
-        let mut tail = TailCursor::with_store(store, "logs".into(), QueryLimits::default()).await;
+        let mut tail = TailCursor::with_store(
+            store,
+            "logs".into(),
+            QueryLimits::default(),
+            Arc::new(DataFusionExecutor),
+        )
+        .await;
         ing.compact(u64::MAX).await.unwrap();
 
         // Compaction publishes new paths, but they contain rows the stream has
@@ -4026,6 +4073,71 @@ mod tests {
         let first = transcript(7).await;
         assert_eq!(first, transcript(7).await);
         assert_ne!(first, transcript(8).await);
+    }
+
+    #[tokio::test]
+    async fn serving_query_uses_injected_executor_for_rows_histogram_and_arrow() {
+        use verdigris_query::{
+            serving::{ArrowScan, JsonScan},
+            ScanExecutor,
+        };
+        #[derive(Default)]
+        struct Counting {
+            json: AtomicU64,
+            arrow: AtomicU64,
+        }
+        #[async_trait::async_trait]
+        impl ScanExecutor<JsonScan> for Counting {
+            async fn scan(&self, request: SqlRequest<'_>) -> anyhow::Result<Vec<Value>> {
+                assert!(!request.files.is_empty());
+                self.json.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![json!({"total": 1, "errors": 0})])
+            }
+        }
+        #[async_trait::async_trait]
+        impl ScanExecutor<ArrowScan> for Counting {
+            async fn scan(
+                &self,
+                _: SqlRequest<'_>,
+            ) -> anyhow::Result<verdigris_query::engine::ArrowOutput> {
+                self.arrow.fetch_add(1, Ordering::Relaxed);
+                Ok(verdigris_query::engine::ArrowOutput {
+                    bytes: vec![],
+                    rows: 1,
+                })
+            }
+        }
+        let s: Store = Arc::new(object_store::memory::InMemory::new());
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        let mut st = audit_test_state(s.clone(), tx);
+        let counter = Arc::new(Counting::default());
+        st.executor = counter.clone();
+        verdigris_ingest::Ingestor::new(s, st.table.as_str())
+            .ingest(
+                verdigris_ingest::generate::generate(5, 1, 0),
+                &st.cfg.routing,
+                st.cfg.ingest.batch_policy(),
+            )
+            .await
+            .unwrap();
+        for arrow in [false, true] {
+            let mut h = HeaderMap::new();
+            if arrow {
+                h.insert(
+                    ACCEPT,
+                    "application/vnd.apache.arrow.stream".parse().unwrap(),
+                );
+            }
+            let req = QueryReq {
+                sql: "SELECT * FROM t".into(),
+                tiers: vec![],
+                histogram: true,
+            };
+            assert!(h_query(State(st.clone()), h, None, Json(req)).await.is_ok());
+        }
+        assert_eq!(counter.json.load(Ordering::Relaxed), 3);
+        assert_eq!(counter.arrow.load(Ordering::Relaxed), 1);
     }
 
     fn audit_rec(i: i64) -> QueryRecord {
@@ -4287,6 +4399,7 @@ mod tests {
             store,
             query_cache: Arc::new(QueryCache::new(1024 * 1024)),
             dashboard_cache: None,
+            executor: Arc::new(DataFusionExecutor),
             audit_tx: tx,
         }
     }
@@ -4407,6 +4520,7 @@ mod tests {
         };
         assert!(save_alerts_cas(&store, table, &doc, None).await.unwrap());
         let evaluator = AlertEvaluator {
+            executor: st.executor.clone(),
             store: store.clone(),
             table: st.table.clone(),
             alerts_lock: st.alerts_lock.clone(),

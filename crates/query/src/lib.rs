@@ -46,10 +46,25 @@ pub struct ScanResult {
     pub rows: Option<u64>,
 }
 
-#[async_trait]
-pub trait ScanExecutor: Send + Sync {
-    async fn scan(&self, plan: &ScanPlan) -> anyhow::Result<ScanResult>;
+/// Each execution mode has a typed borrowed request and an owned result.
+pub trait ScanFamily {
+    type Request<'a>: Send;
+    type Output: Send;
 }
+
+pub struct ModeledScan;
+impl ScanFamily for ModeledScan {
+    type Request<'a> = &'a ScanPlan;
+    type Output = ScanResult;
+}
+
+#[async_trait]
+pub trait ScanExecutor<F: ScanFamily = ModeledScan>: Send + Sync {
+    async fn scan(&self, plan: F::Request<'_>) -> anyhow::Result<F::Output>;
+}
+
+#[cfg(feature = "datafusion")]
+pub mod serving;
 
 /// Deterministic, dependency-free executor. Computes how long a scan *would*
 /// take from a throughput model rather than executing it. The throughput figure
