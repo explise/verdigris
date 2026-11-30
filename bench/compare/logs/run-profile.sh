@@ -124,6 +124,12 @@ if [[ "${RECENT_CONTINUATION:-0}" == 1 ]]; then
   "${ROW_GROUP_PYTHON:?set ROW_GROUP_PYTHON to the PyArrow interpreter}" -B \
     bench/compare/logs/recent_row_group_bounds.py "$minio_address" "$scratch/search-manifest.json" \
     "$ROWS" > "$OUT/row-group-bounds.json"
+  chmod 644 "$scratch/search-manifest.json" "$OUT/row-group-bounds.json"
+  docker run --rm --pull never --network "$net" --cpus="$SERVICE_CPUS" --memory=3g \
+    --mount "type=bind,src=$scratch,dst=/evidence,readonly" \
+    --mount "type=bind,src=$OUT,dst=/reports,readonly" \
+    -e TOKIO_WORKER_THREADS="$SERVICE_CPUS" --entrypoint /usr/local/bin/recent_mask_control \
+    "$VDG_IMAGE" > "$OUT/native-mask-control.json"
   timeout 5s docker logs --timestamps --tail 2000 "$vdg" > "$OUT/server-warnings-before-search.log" 2>&1 || true
   "${profile[@]}" --port "$port" --recent-continuation --iterations "$ITERATIONS" \
     --warmup "$WARMUP" --out "$OUT/recent-continuation.json" || search_status=$?

@@ -57,6 +57,8 @@ RUN find crates -name '*.rs' -exec touch {} + \
     && cargo build --release --features "serve apply" -p vdg \
     && cp /src/target/release/vdg /usr/local/bin/vdg
 
+RUN cargo build --locked --release -p verdigris-query --features datafusion --example recent_mask_control
+
 FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends tini ca-certificates curl \
@@ -64,6 +66,7 @@ RUN apt-get update \
     && useradd -u 10001 -m verdigris
 
 COPY --from=builder /usr/local/bin/vdg /usr/local/bin/vdg
+COPY --from=builder /src/target/release/examples/recent_mask_control /usr/local/bin/recent_mask_control
 RUN mkdir -p /app/data /app/config && chown -R verdigris:verdigris /app
 
 USER verdigris
