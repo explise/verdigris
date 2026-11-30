@@ -36,6 +36,7 @@ cleanup() {
   if [[ -n "$volume" ]]; then docker volume rm "$volume" >/dev/null || true; fi
   if [[ -n "$net" ]]; then docker network rm "$net" >/dev/null || true; fi
   if [[ -f "$scratch/config.toml" ]]; then unlink "$scratch/config.toml"; fi
+  rm -f -- "$scratch/search-manifest.json"
   rmdir "$scratch"
 }
 trap cleanup EXIT
@@ -43,7 +44,7 @@ trap cleanup EXIT
 net=$(docker network create "$nonce")
 volume=$(docker volume create "$nonce")
 docker run --rm --pull never -v "$volume:/data" "$BUSYBOX" chown 65532:65532 /data
-minio=$(docker run -d --pull never --network "$net" --network-alias minio \
+minio=$(docker run -d --pull never --network "$net" --network-alias minio -p 127.0.0.1::9000 \
   --cpus="$SERVICE_CPUS" --memory=3g -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
   -e MINIO_UPDATE=off -v "$volume:/data" "$MINIO" server /data)
 for attempt in {1..30}; do
@@ -119,6 +120,10 @@ if [[ "${RECENT_CONTINUATION:-0}" == 1 ]]; then
     cat local/verdigris/bench/_metadata/manifest.json > "$scratch/search-manifest.json"
   jq -ec '[.files[] | {min_ts, max_ts, bytes, rows, tier, row_groups}] | select(length > 0)' \
     "$scratch/search-manifest.json" > "$OUT/file-bounds.json"
+  minio_address=$(docker port "$minio" 9000/tcp)
+  "${ROW_GROUP_PYTHON:?set ROW_GROUP_PYTHON to the PyArrow interpreter}" -B \
+    bench/compare/logs/recent_row_group_bounds.py "$minio_address" "$scratch/search-manifest.json" \
+    "$ROWS" > "$OUT/row-group-bounds.json"
   timeout 5s docker logs --timestamps --tail 2000 "$vdg" > "$OUT/server-warnings-before-search.log" 2>&1 || true
   "${profile[@]}" --port "$port" --recent-continuation --iterations "$ITERATIONS" \
     --warmup "$WARMUP" --out "$OUT/recent-continuation.json" || search_status=$?

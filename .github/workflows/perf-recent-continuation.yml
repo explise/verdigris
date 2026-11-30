@@ -38,9 +38,14 @@ jobs:
           docker pull cgr.dev/chainguard/minio@sha256:634c989a2f1029162fc2676c263caa181213b9410449968532f750a6fb77532d
           docker pull cgr.dev/chainguard/minio-client@sha256:36ac7ab6d181f259ab62defe0bb55ad1dbf89b152f0b8f49b1c63049374d812f
           docker pull busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+      - name: Install the pinned Parquet metadata reader
+        run: |
+          python3 -m venv "$RUNNER_TEMP/vdg-parquet-metadata"
+          "$RUNNER_TEMP/vdg-parquet-metadata/bin/pip" install --only-binary=:all: pyarrow==23.0.1
       - name: Compare full SQL and disjoint time slices with exact audited rows
         env:
           RECENT_CONTINUATION: '1'
+          ROW_GROUP_PYTHON: ${{ runner.temp }}/vdg-parquet-metadata/bin/python
           VDG_IMAGE: verdigris-recent-continuation:local
           SERVICE_CPUS: '2'
           ROWS: ${{ matrix.rows }}
