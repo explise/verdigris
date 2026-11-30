@@ -4384,6 +4384,7 @@ mod tests {
             let (tx, _) = tokio::sync::mpsc::channel(1);
             let state = audit_test_state(verdigris_storage::build(&cfg).unwrap(), tx);
             AlertEvaluator {
+                executor: state.executor.clone(),
                 store: state.store.clone(),
                 table: Arc::new(table.into()),
                 alerts_lock: state.alerts_lock.clone(),
