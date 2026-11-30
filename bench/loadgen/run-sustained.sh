@@ -22,7 +22,7 @@ mkdir -p "$out"
 minio_image=cgr.dev/chainguard/minio@sha256:634c989a2f1029162fc2676c263caa181213b9410449968532f750a6fb77532d
 mc=cgr.dev/chainguard/minio-client@sha256:36ac7ab6d181f259ab62defe0bb55ad1dbf89b152f0b8f49b1c63049374d812f
 busybox=busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
-nonce="vdg-sustained-$(python3 -c 'import uuid; print(uuid.uuid4().hex[:12])')"
+nonce="vdg-sustained-$(python3 -u -c 'import uuid; print(uuid.uuid4().hex[:12])')"
 net=
 vol=
 minio=
@@ -68,14 +68,31 @@ project_put_trace() {
 import json
 import sys
 
-stream = sys.stdin.read()
-decoder = json.JSONDecoder()
-offset = 0
-while (start := stream.find("{", offset)) >= 0:
-    try:
-        value, offset = decoder.raw_decode(stream, start)
-    except ValueError:
-        offset = start + 1
+def events():
+    lines = []
+    length = 0
+    for line in sys.stdin:
+        if line.startswith("{"):
+            lines = []
+            length = 0
+        elif not lines:
+            continue
+        length += len(line)
+        if length > 65536:
+            lines = []
+            continue
+        lines.append(line)
+        if line.rstrip() == "}" or len(lines) == 1 and line.rstrip().endswith("}"):
+            try:
+                value = json.loads("".join(lines))
+            except ValueError:
+                value = None
+            lines = []
+            if isinstance(value, dict):
+                yield value
+
+for index, value in enumerate(events()):
+    if index >= 100000:
         continue
     record = value.get("trace", value)
     if not isinstance(record, dict):
@@ -92,6 +109,9 @@ start_put_trace() {
 docker run -d --name "$nonce-trace" --network "$net" --log-driver json-file --log-opt max-size=8m --log-opt max-file=4 \
   -e MC_HOST_local=http://minioadmin:minioadmin@minio:9000 "$mc" \
   --json admin trace local >/dev/null
+  docker logs -f "$nonce-trace" 2>&1 | project_put_trace > "$out/minio-put-trace.jsonl" &
+  trace_pid=$!
+
 # Prove the pinned client is receiving the PUT stream before starting timed load.
 for attempt in {1..10}; do
   printf 'trace fixture preflight\n' > "$out/_trace_probe"
@@ -99,7 +119,7 @@ for attempt in {1..10}; do
     --mount "type=bind,src=$out/_trace_probe,dst=/trace-probe,readonly" \
     -e MC_HOST_local=http://minioadmin:minioadmin@minio:9000 "$mc" \
     cp /trace-probe local/verdigris/_trace_probe >/dev/null
-  if docker logs "$nonce-trace" 2>&1 | project_put_trace | grep -F _trace_probe >/dev/null; then break; fi
+  if grep -F _trace_probe "$out/minio-put-trace.jsonl" >/dev/null; then break; fi
   if [[ "$attempt" == 10 ]]; then
     echo 'No MinIO trace event arrived for the fixture PUT.' >&2
     docker inspect --format '{{.State.Status}} exit={{.State.ExitCode}}' "$nonce-trace" >&2
@@ -226,7 +246,7 @@ done
 wait "$load_pid"
 wait "$pressure_pid"
 docker stop -t 1 "$nonce-trace" >/dev/null || true
-docker logs "$nonce-trace" 2>&1 | project_put_trace > "$out/minio-put-trace.jsonl" || true
+wait "$trace_pid" || true
 stop_put_trace
 
 if [[ "${PROFILE_INGEST_PHASES:-0}" == 1 ]]; then
