@@ -1,0 +1,43 @@
+name: MinIO admission default-profile replay
+on:
+  push:
+    branches: [codex/admission-default-233172e]
+    paths: [.github/workflows/perf-admission-default.yml]
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      VDG_IMAGE: verdigris-admission:local
+      DASHBOARD_SNAPSHOT_CACHE: 'false'
+      CHEAP_PERMITS: '1'
+      SCHEDULED_ALERT_WAIT_MS: '50'
+      RETIRED_GRACE_SECS: '3600'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 233172eed8552c00b0de088d52872c28cdb287de
+          persist-credentials: false
+      - name: Build shipped binary
+        run: docker build -f bench/Dockerfile.vdg -t "$VDG_IMAGE" .
+      - name: Run the three fixed-rate trials
+        env:
+          OUT: ${{ runner.temp }}/admission
+        run: bash bench/admission/run-fixed.sh
+      - name: Check trial gates
+        env:
+          OUT: ${{ runner.temp }}/admission
+        run: |
+          set -o pipefail
+          jq -e '.admission.maxConcurrent == 4 and (.audit | .failedTotal == 0 and .timedOutTotal == 0 and .saturatedTotal == 0)' "$OUT/metrics-after.json" > "$OUT/healthy-audit.txt" || audit_failed=1
+          python3 -B bench/admission/check-fixed.py "$OUT" --expect-backing disk | tee "$OUT/decision.json"
+          jq -e 'all(.trials[]; (.classes.dashboard.ok > 0) and (.background_alerts["verdigris_alert_evaluations_total{outcome=\"completed\"}"] > 0))' "$OUT/decision.json"
+          test "${audit_failed:-0}" -eq 0
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: minio-admission-default
+          path: ${{ runner.temp }}/admission
+          retention-days: 7
