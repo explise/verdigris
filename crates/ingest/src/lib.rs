@@ -114,6 +114,29 @@ fn live_parts(manifest: &Manifest) -> HashMap<(Tier, &str), &str> {
         .collect()
 }
 
+/// Uploads in this process can share the observed namespace. The authoritative
+/// manifest CAS still checks every part. A newer generation can inherit live
+/// parts from older generations, but cannot publish any new ones there.
+struct UploadLayout {
+    generation: u64,
+    inherited: [HashMap<String, String>; 3],
+}
+
+impl UploadLayout {
+    fn new(table: &str, manifest: &Manifest) -> Self {
+        let mut inherited: [HashMap<String, String>; 3] = Default::default();
+        for ((tier, leaf), path) in live_parts(manifest) {
+            if path != part_path(table, tier, manifest.compaction_gen, leaf) {
+                inherited[tier.index()].insert(leaf.to_owned(), path.to_owned());
+            }
+        }
+        Self {
+            generation: manifest.compaction_gen,
+            inherited,
+        }
+    }
+}
+
 fn file_from_stats(path: String, bytes: u64, tier: Tier, stats: encode::FileStats) -> DataFile {
     let mut file = DataFile {
         path,
@@ -141,6 +164,7 @@ type BeforeCompactionCommit =
 
 /// Writes a single logical table's data + manifest to an object store.
 pub struct Ingestor {
+    upload_layout: tokio::sync::Mutex<Option<Arc<UploadLayout>>>,
     minute_summaries: bool,
     store: Arc<dyn ObjectStore>,
     table: String,
@@ -158,6 +182,7 @@ pub struct Ingestor {
 impl Ingestor {
     pub fn new(store: Arc<dyn ObjectStore>, table: impl Into<String>) -> Self {
         Self {
+            upload_layout: Default::default(),
             store,
             minute_summaries: false,
             table: table.into(),
@@ -398,6 +423,17 @@ impl Ingestor {
         }
     }
 
+    async fn upload_layout(&self) -> anyhow::Result<Arc<UploadLayout>> {
+        let mut cached = self.upload_layout.lock().await;
+        if let Some(layout) = cached.as_ref() {
+            return Ok(layout.clone());
+        }
+        let manifest = self.load_manifest().await?;
+        let layout = Arc::new(UploadLayout::new(&self.table, &manifest));
+        *cached = Some(layout.clone());
+        Ok(layout)
+    }
+
     /// Append already-written data files to the manifest under optimistic
     /// concurrency: load → merge (skipping any path already present, so a retry or
     /// a content-hash duplicate can't double-count) → commit; retry on conflict.
@@ -411,6 +447,17 @@ impl Ingestor {
                 let _timer = self.phase_timer(IngestPhase::ManifestLoad);
                 self.load_manifest_versioned().await?
             };
+            // Refresh from the GET already required by publication. Holding a
+            // stale hint only changes where the writer stages its bytes.
+            {
+                let mut cached = self.upload_layout.lock().await;
+                if cached
+                    .as_ref()
+                    .is_none_or(|old| old.generation < manifest.compaction_gen)
+                {
+                    *cached = Some(Arc::new(UploadLayout::new(&self.table, &manifest)));
+                }
+            }
             let mut resolved = Vec::with_capacity(files.len());
             let active = live_parts(&manifest);
             let mut restaged = Vec::new();
@@ -501,18 +548,17 @@ impl Ingestor {
         &self,
         records: &[LogRecord],
         tier: Tier,
-        generation: u64,
-        live: &HashMap<(Tier, &str), &str>,
+        layout: &UploadLayout,
     ) -> anyhow::Result<DataFile> {
         let (bytes, stats, path) = {
             let _timer = self.phase_timer(IngestPhase::Encode);
             let (bytes, stats) =
                 encode::encode_parquet_with_minute_summaries(records, self.minute_summaries)?;
             let leaf = format!("part-{}.parquet", content_hash(&bytes));
-            let path = live
-                .get(&(tier, leaf.as_str()))
-                .map(|path| (*path).to_owned())
-                .unwrap_or_else(|| part_path(&self.table, tier, generation, &leaf));
+            let path = layout.inherited[tier.index()]
+                .get(&leaf)
+                .cloned()
+                .unwrap_or_else(|| part_path(&self.table, tier, layout.generation, &leaf));
             (bytes, stats, path)
         };
         let len = bytes.len() as u64;
@@ -577,8 +623,7 @@ impl Ingestor {
         if records.peek().is_none() {
             return Ok(Vec::new());
         }
-        let manifest = self.load_manifest().await?;
-        let live = live_parts(&manifest);
+        let layout = self.upload_layout().await?;
         let mut batchers = [
             Batcher::new(policy),
             Batcher::new(policy),
@@ -591,10 +636,7 @@ impl Ingestor {
             let i = tier.index();
             if batchers[i].push(record) {
                 let batch = batchers[i].take();
-                written.push(
-                    self.write_file(&batch, tier, manifest.compaction_gen, &live)
-                        .await?,
-                );
+                written.push(self.write_file(&batch, tier, &layout).await?);
             }
         }
         // Flush leftover batches in fixed hot→cold order.
@@ -602,10 +644,7 @@ impl Ingestor {
             let i = tier.index();
             if !batchers[i].is_empty() {
                 let batch = batchers[i].take();
-                written.push(
-                    self.write_file(&batch, tier, manifest.compaction_gen, &live)
-                        .await?,
-                );
+                written.push(self.write_file(&batch, tier, &layout).await?);
             }
         }
 
@@ -1737,6 +1776,40 @@ mod tests {
         let paths: HashSet<_> = m.files.iter().map(|f| f.path.as_str()).collect();
         assert!(paths.contains("logs/hot/part-b.parquet"));
         assert!(!paths.contains("logs/hot/part-c.parquet"));
+    }
+
+    #[tokio::test]
+    async fn repair_legacy_live_tombstone_without_deleting_bytes() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let ing = Ingestor::new(store.clone(), "logs");
+        let file = sample_file("logs/hot/part-00001.parquet");
+        let path = ObjPath::from(file.path.as_str());
+        store
+            .put(&path, bytes::Bytes::from_static(b"legacy bytes").into())
+            .await
+            .unwrap();
+        let mut old = Manifest::new("logs");
+        old.retire([file.path.clone()], 0);
+        old.add(file);
+        assert_eq!(
+            ing.commit_manifest(&old, None).await.unwrap(),
+            CommitOutcome::Committed
+        );
+        assert_eq!(ing.reclaim_retired(0).await.unwrap(), 0);
+        let current = ing.load_manifest().await.unwrap();
+        assert!(current.retired.is_empty());
+        assert_eq!(current.files.len(), 1);
+        assert_eq!(
+            store
+                .get(&path)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"legacy bytes"
+        );
     }
 
     #[tokio::test]

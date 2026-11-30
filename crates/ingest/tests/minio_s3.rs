@@ -581,3 +581,26 @@ async fn republished_part_survives_minio_reclamation() {
     reset(&store, TABLE).await;
     replay_across_reclamation(store, TABLE).await;
 }
+
+#[tokio::test]
+async fn cached_upload_layout_does_not_read_the_manifest_per_batch() {
+    use verdigris_ingest::phases::{IngestPhase, IngestPhaseMetrics};
+    let store: Store = std::sync::Arc::new(object_store::memory::InMemory::new());
+    let phases = std::sync::Arc::new(IngestPhaseMetrics::default());
+    let writer = Ingestor::new(store, "reads").with_phase_metrics(phases.clone());
+    let routing = RoutingConfig::default();
+    let policy = BatchPolicy::default();
+    for i in 0..4 {
+        writer
+            .ingest(records(&format!("service-{i}"), 8), &routing, policy)
+            .await
+            .unwrap();
+    }
+    // Four publication reads plus the single cold read that initializes upload placement.
+    assert_eq!(phases.totals(IngestPhase::ManifestRead).2, 5);
+    writer
+        .write_batches(records("later", 8), &routing, policy)
+        .await
+        .unwrap();
+    assert_eq!(phases.totals(IngestPhase::ManifestRead).2, 5);
+}
