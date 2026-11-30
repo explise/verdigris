@@ -40,7 +40,7 @@ jobs:
           export LOADGEN="$PWD/bench/loadgen/target/release/verdigris-loadgen"
           root="$OUT"
           status=0
-          for arm in shared dedicated; do
+          for arm in dedicated shared; do
             export OUT="$root/$arm"
             isolate=0
             if [[ "$arm" == dedicated ]]; then isolate=1; fi
