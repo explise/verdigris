@@ -33,7 +33,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use futures::Stream;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
@@ -4614,18 +4614,14 @@ mod tests {
             .await
             .expect("single permit");
         // Nothing else can be admitted; the old code created a second permit.
-        assert!(
-            admission
-                .admit(false, Duration::from_millis(5))
-                .await
-                .is_err()
-        );
-        assert!(
-            admission
-                .admit(true, Duration::from_millis(5))
-                .await
-                .is_err()
-        );
+        assert!(admission
+            .admit(false, Duration::from_millis(5))
+            .await
+            .is_err());
+        assert!(admission
+            .admit(true, Duration::from_millis(5))
+            .await
+            .is_err());
     }
 
     #[tokio::test]
