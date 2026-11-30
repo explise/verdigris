@@ -141,7 +141,7 @@ fi
 chmod 644 "$out/config.toml"
 start_vdg() {
   vdg=$(docker run -d --pull never --network "$net" --cpus="$vdg_cpus" --memory=4g -p 127.0.0.1::8080 \
-    -e VERDIGRIS_CONFIG=/app/config/bench.toml -e TOKIO_WORKER_THREADS="$vdg_cpus" -e RUST_LOG=warn \
+    -e VERDIGRIS_CONFIG=/app/config/bench.toml -e TOKIO_WORKER_THREADS="$vdg_cpus" -e RUST_LOG=warn,object_store::client::retry=info \
     --mount "type=bind,src=$out/config.toml,dst=/app/config/bench.toml,readonly" \
     "$VDG_IMAGE" serve --port 8080 --table logs --role all)
 }
@@ -234,6 +234,17 @@ minio_pid=$(docker inspect --format '{{.State.Pid}}' "$minio")
   done
 ) > "$out/pressure.txt" &
 pressure_pid=$!
+(
+  while kill -0 "$load_pid" 2>/dev/null; do
+    printf 'sample %s\n' "$(date +%s%3N)"
+    if command -v ss >/dev/null && command -v nsenter >/dev/null; then
+      sudo -n nsenter -t "$vdg_pid" -n ss -tin '( dport = :9000 )' || true
+    fi
+    sleep 1
+  done
+) > "$out/client-tcp.txt" 2>&1 &
+tcp_sampler_pid=$!
+
 while kill -0 "$load_pid" 2>/dev/null; do
   if [[ "${PROFILE_INGEST_PHASES:-0}" == 1 ]]; then
     capture_phases "$(date -u +%s)" || true
@@ -245,6 +256,7 @@ while kill -0 "$load_pid" 2>/dev/null; do
 done
 wait "$load_pid"
 wait "$pressure_pid"
+wait "$tcp_sampler_pid"
 docker stop -t 1 "$nonce-trace" >/dev/null || true
 wait "$trace_pid" || true
 stop_put_trace
