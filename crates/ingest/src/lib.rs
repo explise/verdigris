@@ -1779,6 +1779,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_delete_keeps_a_durable_tombstone_for_restart() {
+        use verdigris_core::rng::{Rng, SeededRng};
+        use verdigris_storage::SimObjectStore;
+        let clock = Arc::new(SimClock::new(1_000));
+        let store = Arc::new(SimObjectStore::new(clock.clone()));
+        let path = ObjPath::from("logs/hot/retired.parquet");
+        let bytes = bytes::Bytes::from_static(b"retired bytes");
+        store.put(&path, bytes.clone().into()).await.unwrap();
+        let writer = Ingestor::new(store.clone(), "logs").with_clock(clock.clone());
+        let mut manifest = Manifest::new("logs");
+        manifest.retire([path.to_string()], 1_000);
+        assert_eq!(
+            writer.commit_manifest(&manifest, None).await.unwrap(),
+            CommitOutcome::Committed
+        );
+        drop(writer);
+        clock.advance(5_000);
+        // Pick a reproducible seed for a successful manifest GET followed by a
+        // failed DELETE. This exercises the error branch on the real store seam.
+        const PPM: u32 = 500_000;
+        let seed = (0..128)
+            .find(|seed| {
+                let mut rng = SeededRng::from_seed(*seed);
+                rng.next_u64() % 1_000_000 >= u64::from(PPM)
+                    && rng.next_u64() % 1_000_000 < u64::from(PPM)
+            })
+            .unwrap();
+        let store = Arc::new(
+            Arc::try_unwrap(store)
+                .unwrap()
+                .with_seed(seed)
+                .with_fault_rate_ppm(PPM),
+        );
+        let first = Ingestor::new(store.clone(), "logs").with_clock(clock.clone());
+        assert_eq!(
+            first.reclaim_retired(1_000).await.unwrap(),
+            0,
+            "seed {seed}"
+        );
+        drop(first);
+        let store = Arc::new(Arc::try_unwrap(store).unwrap().with_fault_rate_ppm(0));
+        let restarted = Ingestor::new(store.clone(), "logs").with_clock(clock);
+        assert_eq!(
+            store.get(&path).await.unwrap().bytes().await.unwrap(),
+            bytes
+        );
+        assert_eq!(restarted.load_manifest().await.unwrap().retired.len(), 1);
+        assert_eq!(restarted.reclaim_retired(1_000).await.unwrap(), 1);
+        assert!(matches!(
+            store.head(&path).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+        assert!(restarted.load_manifest().await.unwrap().retired.is_empty());
+        assert_eq!(restarted.reclaim_retired(1_000).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn repair_legacy_live_tombstone_without_deleting_bytes() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let ing = Ingestor::new(store.clone(), "logs");
