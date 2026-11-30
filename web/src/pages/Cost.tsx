@@ -48,12 +48,19 @@ export default function Cost() {
               </div>
             </Card>
             <Card class="pad-lg">
-              <CardHead title="Daily spend" hint={`last ${days()} days · $/day`} />
+              <CardHead title="Estimated daily spend" hint={`last ${days()} days · recorded UTC dates`} />
               <Show when={(c()!.spendSeries ?? []).length > 1} fallback={<div class="empty" style={{ padding: "44px 0" }}>no spend history yet</div>}>
-                <AreaSVG data={c()!.spendSeries} max={Math.max(4, ...c()!.spendSeries)} />
+                <Show when={c()!.spendDaysUtcMs} fallback={<AreaSVG data={c()!.spendSeries} max={Math.max(4, ...c()!.spendSeries)} />}>
+                  {(dates) => <div style={{ "max-height": "210px", "overflow-y": "auto" }}>
+                    <HBars items={dates().map((ms, i) => ({
+                      name: new Date(ms).toISOString().slice(0, 10), value: c()!.spendSeries[i],
+                      label: usd(c()!.spendSeries[i]),
+                    })).reverse()} />
+                  </div>}
+                </Show>
               </Show>
               <div style={{ "margin-top": "18px" }}><CardHead title="Sovereignty" /></div>
-              <p class="muted" style={{ "font-size": "12.5px", "line-height": 1.6, margin: 0 }}>Every figure here is <b style={{ color: "var(--ink)" }}>your own AWS bill</b> — Verdigris charges no per-GB ingestion margin. Data never leaves your bucket.</p>
+              <p class="muted" style={{ "font-size": "12.5px", "line-height": 1.6, margin: 0 }}>Daily estimates combine a sample of active storage with retrieval estimates from recorded queries. Days without storage samples are omitted.</p>
             </Card>
           </div>
           <Card class="pad-lg">

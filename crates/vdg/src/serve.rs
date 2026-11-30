@@ -14,6 +14,8 @@
 //! `[auth]`) gates the `/v1/*` surface; the static frontend and `/config.json`
 //! stay open so the UI can boot pre-auth.
 
+mod spend;
+
 use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fmt::Write as _;
@@ -56,6 +58,7 @@ use verdigris_ingest::phases::{IngestPhase, IngestPhaseMetrics, PhaseTimer};
 use verdigris_ingest::wire::JsonLog;
 use verdigris_query::engine::{QueryCache, QueryLimits, ResultTooLarge};
 use verdigris_query::index::IndexedFile;
+use verdigris_query::serving::{DataFusionExecutor, ServingExecutor, SqlRequest};
 use verdigris_storage::Store;
 
 /// Which HTTP surface this node exposes (from `vdg serve --role`).
@@ -130,6 +133,7 @@ struct AppState {
     /// CAS, so the audit trail survives restarts (the audit endpoint reads the
     /// persisted doc, which collects records from all replicas).
     query_history: Arc<tokio::sync::Mutex<VecDeque<QueryRecord>>>,
+    spend_cache: Arc<tokio::sync::Mutex<spend::Samples>>,
     /// Observability for the background auto-compaction scheduler. Updated by the
     /// scheduler task; read (with a live pending count) by `/v1/metrics`.
     compaction: Arc<CompactionMetrics>,
@@ -144,6 +148,7 @@ struct AppState {
     /// Shared, bounded Parquet metadata + schema cache. Scoped to this store and
     /// table; per-query execution memory remains isolated in the engine.
     query_cache: Arc<QueryCache>,
+    executor: Arc<dyn ServingExecutor>,
     dashboard_cache: Option<Arc<DashboardCache>>,
     /// Audit records are persisted by one background writer. Handlers enqueue a
     /// job and wait (bounded) for its acknowledgement, so a healthy store makes
@@ -409,6 +414,8 @@ const AUDIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct AuditDoc {
     queries: Vec<QueryRecord>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    evicted_retrieval_usd: std::collections::BTreeMap<u64, f64>,
 }
 
 fn audit_path(table: &str) -> ObjPath {
@@ -447,13 +454,7 @@ async fn load_audit(s: &Store, table: &str) -> anyhow::Result<(AuditDoc, Option<
 async fn append_audit(s: &Store, table: &str, rec: QueryRecord) -> anyhow::Result<()> {
     for _ in 0..4 {
         let (mut doc, version) = load_audit(s, table).await?;
-        if rec.id.is_empty() || !doc.queries.iter().any(|r| r.id == rec.id) {
-            doc.queries.push(rec.clone());
-        }
-        if doc.queries.len() > QUERY_HISTORY_CAP {
-            let excess = doc.queries.len() - QUERY_HISTORY_CAP;
-            doc.queries.drain(..excess);
-        }
+        append_records_to_doc(&mut doc, vec![rec.clone()]);
         let bytes = serde_json::to_vec(&doc).context("serializing audit doc")?;
         let mode = match version {
             Some(v) => PutMode::Update(v),
@@ -497,20 +498,22 @@ struct AuditCache {
 /// Append records, de-duplicating by record id. Ids are unique per process and
 /// monotonic; empty ids are legacy records and are never matched against.
 fn append_records_to_doc(doc: &mut AuditDoc, records: Vec<QueryRecord>) {
-    let known: std::collections::HashSet<String> = doc
+    let mut known: std::collections::HashSet<String> = doc
         .queries
         .iter()
         .filter(|r| !r.id.is_empty())
         .map(|r| r.id.clone())
         .collect();
     for rec in records {
-        if rec.id.is_empty() || !known.contains(&rec.id) {
+        if rec.id.is_empty() || known.insert(rec.id.clone()) {
             doc.queries.push(rec);
         }
     }
     if doc.queries.len() > QUERY_HISTORY_CAP {
         let excess = doc.queries.len() - QUERY_HISTORY_CAP;
-        doc.queries.drain(..excess);
+        for old in doc.queries.drain(..excess) {
+            spend::retire_cost(&mut doc.evicted_retrieval_usd, &old);
+        }
     }
 }
 
@@ -850,6 +853,32 @@ impl HttpMetrics {
         self.latency_sum_ms
             .fetch_add(latency_ms as u64, Ordering::Relaxed);
         self.latency_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Finite upper bound of the nearest-rank p99 across completed HTTP handlers.
+    /// The extra counter contains durations above the largest finite bucket.
+    fn http_latency(&self) -> Value {
+        let counts = self
+            .latency
+            .each_ref()
+            .map(|bucket| bucket.load(Ordering::Relaxed));
+        let samples: u64 = counts.iter().sum();
+        let rank = samples - samples / 100;
+        let mut cumulative = 0;
+        let upper_ms = LATENCY_BUCKETS_MS
+            .iter()
+            .zip(counts)
+            .find_map(|(&bound, count)| {
+                cumulative += count;
+                (rank > 0 && cumulative >= rank).then_some(bound)
+            });
+        json!({
+            "samples": samples,
+            "p99UpperMs": upper_ms,
+            "overflowAboveMs": LATENCY_BUCKETS_MS.last(),
+            "population": "all_http_handlers",
+            "window": "since_process_start",
+        })
     }
 
     /// Render Prometheus text exposition format.
@@ -1293,6 +1322,7 @@ async fn admit_alert_query(
 /// Run a rule's SQL and pull out its single numeric result — the `v` column if
 /// present, else the first numeric column of the first row.
 async fn measure(
+    executor: &dyn ServingExecutor,
     s: &Store,
     table: &str,
     files: &[IndexedFile],
@@ -1300,7 +1330,16 @@ async fn measure(
     limits: &QueryLimits,
     _permit: AdmissionPermit,
 ) -> Result<f64, AppError> {
-    let rows = verdigris_query::engine::query_table_json(s.clone(), table, files, sql, limits)
+    let rows = executor
+        .json(SqlRequest {
+            store: s.clone(),
+            table,
+            files,
+            sql,
+            limits,
+            cache: None,
+            profile: None,
+        })
         .await
         .map_err(AppError::from_query)?;
     let Some(Value::Object(row)) = rows.into_iter().next() else {
@@ -1318,6 +1357,7 @@ async fn measure(
 }
 
 struct AlertEvaluator {
+    executor: Arc<dyn ServingExecutor>,
     store: Store,
     table: Arc<String>,
     alerts_lock: Arc<tokio::sync::Mutex<()>>,
@@ -1369,7 +1409,18 @@ async fn evaluate_alert_pass(st: &AlertEvaluator) -> anyhow::Result<()> {
             )
             .await
             {
-                Ok(permit) => measure(s, table, &files, &a.rule.sql, &st.limits, permit).await,
+                Ok(permit) => {
+                    measure(
+                        st.executor.as_ref(),
+                        s,
+                        table,
+                        &files,
+                        &a.rule.sql,
+                        &st.limits,
+                        permit,
+                    )
+                    .await
+                }
                 Err(error) => Err(error),
             };
             let value = match result {
@@ -1502,19 +1553,21 @@ async fn record_webhook_result(
 /// ingest lock across the pass to avoid CAS thrash with local ingests (cross-
 /// replica writers are still resolved by the manifest CAS inside `compact`).
 #[allow(clippy::too_many_arguments)]
-async fn maybe_compact(
+async fn scheduled_compaction_tick(
     s: &Store,
     table: &str,
     ingest_lock: &tokio::sync::Mutex<()>,
     clock: &Arc<dyn Clock>,
-    target_bytes: u64,
-    trigger: usize,
-    max_merge_files: usize,
-    retired_grace_ms: u64,
+    cfg: &verdigris_core::config::CompactionConfig,
     minute_summaries: bool,
     metrics: &CompactionMetrics,
     phases: Option<&IngestPhaseMetrics>,
 ) -> anyhow::Result<()> {
+    clock
+        .sleep(cfg.interval_secs.max(1).saturating_mul(1_000))
+        .await;
+    let target_bytes = cfg.target_bytes();
+    let retired_grace_ms = cfg.retired_grace_ms();
     let ingestor = verdigris_ingest::Ingestor::new(s.clone(), table)
         .with_clock(clock.clone())
         .with_retired_grace_ms(retired_grace_ms)
@@ -1531,7 +1584,7 @@ async fn maybe_compact(
         .map(|(_, n)| *n)
         .max()
         .unwrap_or(0);
-    if max_tier_pending < trigger {
+    if max_tier_pending < cfg.trigger_pending_files {
         return Ok(()); // not enough small files yet to be worth a rewrite
     }
 
@@ -1540,7 +1593,7 @@ async fn maybe_compact(
     let mut passes = 0usize;
     for _ in 0..10_000 {
         let prepared = ingestor
-            .prepare_compaction(target_bytes, max_merge_files)
+            .prepare_compaction(target_bytes, cfg.max_merge_files_per_pass)
             .await?;
         let guard = {
             let _timer =
@@ -1833,12 +1886,22 @@ pub async fn serve_with_clock(
         tokens: Arc::new(tokio::sync::RwLock::new(tokens_doc)),
         metrics: Arc::new(HttpMetrics::new()),
         query_history: Arc::new(tokio::sync::Mutex::new(boot_history)),
+        spend_cache: Default::default(),
         compaction: Arc::new(CompactionMetrics::new()),
         clock,
         store: query_store,
         query_cache,
+        executor: Arc::new(DataFusionExecutor),
         audit_tx,
     };
+
+    if role.serves_writes() {
+        tokio::spawn(spend::writer(
+            state.store.clone(),
+            state.table.clone(),
+            state.clock.clone(),
+        ));
+    }
 
     // Alert evaluator. On a writer role (the single manifest writer owns alert
     // state), seed illustrative rules the first time, evaluate once immediately
@@ -1852,6 +1915,7 @@ pub async fn serve_with_clock(
         )
         .await;
         let evaluator = AlertEvaluator {
+            executor: state.executor.clone(),
             store: state.store.clone(),
             table: state.table.clone(),
             alerts_lock: state.alerts_lock.clone(),
@@ -1883,7 +1947,7 @@ pub async fn serve_with_clock(
         evaluate_all(&evaluator).await;
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(15)).await;
+                evaluator.clock.sleep(15_000).await;
                 evaluate_all(&evaluator).await;
             }
         });
@@ -1902,19 +1966,13 @@ pub async fn serve_with_clock(
             let minute_summaries = state.cfg.ingest.minute_summaries;
             let clock = state.clock.clone();
             tokio::spawn(async move {
-                let target = ccfg.target_bytes();
-                let interval = Duration::from_secs(ccfg.interval_secs.max(1));
                 loop {
-                    tokio::time::sleep(interval).await;
-                    if let Err(e) = maybe_compact(
+                    if let Err(e) = scheduled_compaction_tick(
                         &s,
                         table.as_str(),
                         &lock,
                         &clock,
-                        target,
-                        ccfg.trigger_pending_files,
-                        ccfg.max_merge_files_per_pass,
-                        ccfg.retired_grace_ms(),
+                        &ccfg,
                         minute_summaries,
                         &cm,
                         phases.as_deref(),
@@ -2509,30 +2567,34 @@ async fn h_query(
         let n = rows.len();
         (Vec::new(), Value::Array(rows), n)
     } else if arrow {
-        let out = verdigris_query::engine::query_table_arrow_with_rows_profiled(
-            s.clone(),
-            st.table.as_str(),
-            &files,
-            &sql,
-            &limits(&st),
-            Some(&st.query_cache),
-            profile.as_mut(),
-        )
-        .await
-        .map_err(AppError::from_query)?;
+        let out = st
+            .executor
+            .arrow(SqlRequest {
+                store: s.clone(),
+                table: st.table.as_str(),
+                files: &files,
+                sql: &sql,
+                limits: &limits(&st),
+                cache: Some(&st.query_cache),
+                profile: profile.as_mut(),
+            })
+            .await
+            .map_err(AppError::from_query)?;
         (out.bytes, Value::Null, out.rows)
     } else {
-        let rows = verdigris_query::engine::query_table_json_profiled(
-            s.clone(),
-            st.table.as_str(),
-            &files,
-            &sql,
-            &limits(&st),
-            Some(&st.query_cache),
-            profile.as_mut(),
-        )
-        .await
-        .map_err(AppError::from_query)?;
+        let rows = st
+            .executor
+            .json(SqlRequest {
+                store: s.clone(),
+                table: st.table.as_str(),
+                files: &files,
+                sql: &sql,
+                limits: &limits(&st),
+                cache: Some(&st.query_cache),
+                profile: profile.as_mut(),
+            })
+            .await
+            .map_err(AppError::from_query)?;
         let n = rows.len();
         (Vec::new(), Value::Array(rows), n)
     };
@@ -2543,17 +2605,9 @@ async fn h_query(
     // a row count from the scan it already ran.
     let histogram = if req.histogram {
         let (min_ts, max_ts) = time_range(&m);
-        histogram(
-            &s,
-            st.table.as_str(),
-            &files,
-            min_ts,
-            max_ts,
-            &limits(&st),
-            &st.query_cache,
-        )
-        .await
-        .unwrap_or_default()
+        histogram(&st, &s, st.table.as_str(), &files, min_ts, max_ts)
+            .await
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -2716,16 +2770,7 @@ async fn h_activity(State(st): State<AppState>, Json(req): Json<ActivityReq>) ->
         Vec::new()
     } else {
         let (min_ts, max_ts) = time_range(&m);
-        histogram(
-            &s,
-            st.table.as_str(),
-            &files,
-            min_ts,
-            max_ts,
-            &limits(&st),
-            &st.query_cache,
-        )
-        .await?
+        histogram(&st, &s, st.table.as_str(), &files, min_ts, max_ts).await?
     };
     let events: i64 = histogram
         .iter()
@@ -2775,13 +2820,12 @@ fn time_range(m: &Manifest) -> (i64, i64) {
 /// Time-bucketed histogram (total vs error counts), bucketed into ~60 bins tied
 /// to the table's time range so the strip is stable across queries.
 async fn histogram(
+    st: &AppState,
     s: &Store,
     table: &str,
     files: &[IndexedFile],
     min_ts: i64,
     max_ts: i64,
-    limits: &QueryLimits,
-    cache: &QueryCache,
 ) -> anyhow::Result<Vec<Value>> {
     let range_ms = (max_ts - min_ts).max(1);
     let interval_secs = (range_ms / 60 / 1000).max(1);
@@ -2793,15 +2837,18 @@ async fn histogram(
                 count(*) FILTER (WHERE level = 'ERROR') AS errors \
          FROM {table} GROUP BY {bin} ORDER BY {bin}"
     );
-    let rows = verdigris_query::engine::query_table_json_cached(
-        s.clone(),
-        table,
-        files,
-        &sql,
-        limits,
-        Some(cache),
-    )
-    .await?;
+    let rows = st
+        .executor
+        .json(SqlRequest {
+            store: s.clone(),
+            table,
+            files,
+            sql: &sql,
+            limits: &limits(st),
+            cache: Some(&st.query_cache),
+            profile: None,
+        })
+        .await?;
     Ok(rows
         .into_iter()
         .map(|r| {
@@ -3188,19 +3235,19 @@ async fn dashboard_aggregates(
     let table = st.table.as_str();
     let sql =
         format!("SELECT service, count(*) AS n FROM {table} GROUP BY service ORDER BY n DESC");
-    let services =
-        verdigris_query::engine::query_table_json(s.clone(), table, &files, &sql, &limits(st))
-            .await;
-    let buckets = histogram(
-        s,
-        table,
-        &files,
-        span.0,
-        span.1,
-        &limits(st),
-        &st.query_cache,
-    )
-    .await;
+    let services = st
+        .executor
+        .json(SqlRequest {
+            store: s.clone(),
+            table,
+            files: &files,
+            sql: &sql,
+            limits: &limits(st),
+            cache: None,
+            profile: None,
+        })
+        .await;
+    let buckets = histogram(st, s, table, &files, span.0, span.1).await;
     if let Err(error) = &services {
         tracing::warn!(%error, "dashboard service aggregate failed");
     }
@@ -3259,7 +3306,6 @@ async fn h_metrics(State(st): State<AppState>) -> ApiResult {
     let interval_secs = ((max_ts - min_ts).max(1) / 60 / 1000).max(1) as f64;
     let mut ingest_rate: Vec<f64> = Vec::new();
     let mut error_rate: Vec<f64> = Vec::new();
-    let mut p99: Vec<f64> = Vec::new();
     let mut total_events = 0i64;
     let mut total_errors = 0i64;
     for b in &aggregates.histogram {
@@ -3274,8 +3320,6 @@ async fn h_metrics(State(st): State<AppState>) -> ApiResult {
             0.0
         };
         error_rate.push(er);
-        // No latency field in logs yet, so p99 is MODELED from error rate.
-        p99.push(800.0 + er * 18.0);
     }
 
     let avg = |v: &[f64]| {
@@ -3300,13 +3344,15 @@ async fn h_metrics(State(st): State<AppState>) -> ApiResult {
     Ok(Json(json!({
         "ingestRate": ingest_rate,
         "errorRate": error_rate,
-        "p99": p99, // modeled (no real latency field yet)
+        "p99": null,
+        "p99Source": "unavailable",
+        "serviceLatency": st.metrics.http_latency(),
         "volumeByService": volume_by_service,
         "tiles": {
             "stored": { "value": format!("{total_gib:.2}"), "unit": "GB", "delta": 0.0 },
             "ingest": { "value": format!("{:.0}", avg(&ingest_rate)), "unit": "ev/s", "delta": 0.0 },
             "errors": { "value": format!("{overall_err:.1}"), "unit": "%", "delta": 0.0 },
-            "p99":    { "value": format!("{:.2}", avg(&p99) / 1000.0), "unit": "s", "delta": 0.0 },
+            "p99": null,
         },
         "dashboardSnapshotHits": st.dashboard_cache.as_ref()
             .map_or(0, |cache| cache.hits.load(Ordering::Relaxed)),
@@ -3355,7 +3401,8 @@ struct CostQuery {
 
 async fn h_cost(State(st): State<AppState>, Query(q): Query<CostQuery>) -> ApiResult {
     let days = q.days.unwrap_or(30).clamp(1, 3650);
-    let (_s, m) = manifest(&st).await?;
+    let (s, m) = manifest(&st).await?;
+    let by_tier = spend::monthly_by_tier(&m);
     let mut breakdown = Vec::new();
     let mut total = 0.0;
     for (tier, label) in [
@@ -3363,14 +3410,7 @@ async fn h_cost(State(st): State<AppState>, Query(q): Query<CostQuery>) -> ApiRe
         (Tier::Warm, "Warm storage (Glacier IR)"),
         (Tier::Cold, "Cold storage (Glacier Flex)"),
     ] {
-        let bytes: u64 = m
-            .files
-            .iter()
-            .filter(|f| f.tier == tier)
-            .map(|f| f.bytes)
-            .sum();
-        let usd =
-            (bytes as f64 / cost::GIB) * cost::storage_usd_per_gib_month(tier.default_class());
+        let usd = by_tier[tier.index()];
         total += usd;
         breakdown.push(json!({ "label": label, "usd": usd }));
     }
@@ -3402,13 +3442,16 @@ async fn h_cost(State(st): State<AppState>, Query(q): Query<CostQuery>) -> ApiRe
 
     // Storage is a monthly rate; project it over the selected window.
     let projected = total * days as f64 / 30.0;
+    let (spend_series, spend_days) =
+        spend::history(&s, &st.table, st.clock.now_millis(), days, &st.spend_cache).await?;
     Ok(Json(json!({
         "rangeDays": days,
         "monthToDate": total,
         "projected": projected,
         "lastMonth": total * 0.92,
         "breakdown": breakdown,
-        "spendSeries": [],
+        "spendSeries": spend_series,
+        "spendDaysUtcMs": spend_days,
         "vsHosted": { "ours": total, "hosted": hosted },
         "expensiveQueries": expensive,
     })))
@@ -3506,6 +3549,7 @@ async fn h_alert_create(
     // background wait only applies to the scheduler.
     let permit = admit_alert_query(&st.admission, &st.cfg.query, &files, 50).await?;
     let value = measure(
+        st.executor.as_ref(),
         &s,
         st.table.as_str(),
         &files,
@@ -3628,6 +3672,7 @@ struct TailFile {
 /// published ones, so a burst across several files is drained completely and
 /// equal timestamps are ordinary data.
 struct TailCursor {
+    executor: Arc<dyn ServingExecutor>,
     /// `None` only when the configured store could not be built; the stream then
     /// stays alive with keepalives instead of failing the connection.
     store: Option<Store>,
@@ -3648,10 +3693,19 @@ struct TailCursor {
 impl TailCursor {
     async fn new(st: &AppState) -> Self {
         match store(st) {
-            Ok(s) => Self::with_store(s, st.table.as_str().to_string(), limits(st)).await,
+            Ok(s) => {
+                Self::with_store(
+                    s,
+                    st.table.as_str().to_string(),
+                    limits(st),
+                    st.executor.clone(),
+                )
+                .await
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "live tail cannot build store");
                 Self {
+                    executor: st.executor.clone(),
                     store: None,
                     table: st.table.as_str().to_string(),
                     limits: limits(st),
@@ -3664,8 +3718,14 @@ impl TailCursor {
         }
     }
 
-    async fn with_store(store: Store, table: String, limits: QueryLimits) -> Self {
+    async fn with_store(
+        store: Store,
+        table: String,
+        limits: QueryLimits,
+        executor: Arc<dyn ServingExecutor>,
+    ) -> Self {
         let mut c = Self {
+            executor,
             store: Some(store),
             table,
             limits,
@@ -3746,14 +3806,18 @@ impl TailCursor {
              FROM {} ORDER BY ts ASC",
             self.table
         );
-        let mut rows = verdigris_query::engine::query_table_json(
-            store,
-            &self.table,
-            &files,
-            &sql,
-            &self.limits,
-        )
-        .await?;
+        let mut rows = self
+            .executor
+            .json(SqlRequest {
+                store,
+                table: &self.table,
+                files: &files,
+                sql: &sql,
+                limits: &self.limits,
+                cache: None,
+                profile: None,
+            })
+            .await?;
         for r in &mut rows {
             // Drop the internal helper column so the emitted contract is clean.
             if let Some(obj) = r.as_object_mut() {
@@ -3890,8 +3954,13 @@ mod tests {
 
         // Baseline before any data: a fresh connection streams only what arrives
         // after it connects.
-        let mut tail =
-            TailCursor::with_store(store.clone(), "logs".into(), QueryLimits::default()).await;
+        let mut tail = TailCursor::with_store(
+            store.clone(),
+            "logs".into(),
+            QueryLimits::default(),
+            Arc::new(DataFusionExecutor),
+        )
+        .await;
 
         // 250 rows that all share one millisecond, rolled into three files. The
         // old `ts > last_ts` watermark returned at most the first 100 and then
@@ -3958,7 +4027,13 @@ mod tests {
             .unwrap();
         }
 
-        let mut tail = TailCursor::with_store(store, "logs".into(), QueryLimits::default()).await;
+        let mut tail = TailCursor::with_store(
+            store,
+            "logs".into(),
+            QueryLimits::default(),
+            Arc::new(DataFusionExecutor),
+        )
+        .await;
         ing.compact(u64::MAX).await.unwrap();
 
         // Compaction publishes new paths, but they contain rows the stream has
@@ -3989,7 +4064,14 @@ mod tests {
 
         let lock = tokio::sync::Mutex::new(());
         let metrics = CompactionMetrics::new();
-        let target = 10 * 1024 * 1024;
+        let mut cfg = verdigris_core::config::CompactionConfig {
+            interval_secs: 12 * 3600,
+            trigger_pending_files: 10_000,
+            target_mib: 10,
+            max_merge_files_per_pass: 2,
+            ..Default::default()
+        };
+        let target = cfg.target_bytes();
         // Drive the production scheduler with `SimClock`, not the wall clock —
         // this is the point of the seam. A fixed non-zero start stands in for a
         // real epoch so `last_run_ms` is distinguishable from "never ran" (0).
@@ -3997,21 +4079,9 @@ mod tests {
             Arc::new(verdigris_core::clock::SimClock::new(1_700_000_000_000));
 
         // Trigger far above pending -> no-op; files and counters untouched.
-        maybe_compact(
-            &s,
-            "logs",
-            &lock,
-            &clock,
-            target,
-            10_000,
-            128,
-            verdigris_ingest::DEFAULT_RETIRED_GRACE_MS,
-            false,
-            &metrics,
-            None,
-        )
-        .await
-        .unwrap();
+        scheduled_compaction_tick(&s, "logs", &lock, &clock, &cfg, false, &metrics, None)
+            .await
+            .unwrap();
         assert_eq!(metrics.runs_total.load(Ordering::Relaxed), 0);
         assert_eq!(
             ing.load_manifest().await.unwrap().files.len(),
@@ -4019,23 +4089,12 @@ mod tests {
             "must not compact below the trigger"
         );
 
+        cfg.trigger_pending_files = 2;
         // Low trigger + tiny per-pass budget -> multiple bounded passes drain the
         // backlog fully; files shrink and metrics record one run.
-        maybe_compact(
-            &s,
-            "logs",
-            &lock,
-            &clock,
-            target,
-            2,
-            2,
-            verdigris_ingest::DEFAULT_RETIRED_GRACE_MS,
-            false,
-            &metrics,
-            None,
-        )
-        .await
-        .unwrap();
+        scheduled_compaction_tick(&s, "logs", &lock, &clock, &cfg, false, &metrics, None)
+            .await
+            .unwrap();
         let after = ing.load_manifest().await.unwrap().files.len();
         assert!(
             after < before,
@@ -4043,13 +4102,157 @@ mod tests {
         );
         assert_eq!(metrics.runs_total.load(Ordering::Relaxed), 1);
         assert!(metrics.files_merged_total.load(Ordering::Relaxed) > 0);
-        assert!(metrics.last_run_ms.load(Ordering::Relaxed) > 0);
+        assert_eq!(
+            metrics.last_run_ms.load(Ordering::Relaxed),
+            1_700_000_000_000 + 86_400_000
+        );
         // Fully drained: nothing left pending.
         assert_eq!(
             verdigris_ingest::pending_compaction_total(&ing.load_manifest().await.unwrap(), target),
             0,
             "bounded passes should drain the backlog"
         );
+    }
+
+    #[tokio::test]
+    async fn same_seed_replays_ingest_compaction_and_query() {
+        async fn transcript(seed: u64) -> Vec<u8> {
+            let clock: Arc<dyn Clock> = Arc::new(verdigris_core::clock::SimClock::new(1000));
+            let s: Store = Arc::new(
+                verdigris_storage::sim::SimObjectStore::new(clock.clone()).with_seed(seed),
+            );
+            let ing = verdigris_ingest::Ingestor::new(s.clone(), "logs").with_clock(clock.clone());
+            let mut events = Vec::new();
+            for i in 0..4 {
+                let written = ing
+                    .ingest(
+                        verdigris_ingest::generate::generate(20, seed + i, (i * 100_000) as i64),
+                        &Default::default(),
+                        BatchPolicy {
+                            max_rows: 20,
+                            max_bytes: usize::MAX,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                events.push(json!([
+                    "ingest",
+                    written.iter().map(|f| &f.path).collect::<Vec<_>>()
+                ]));
+            }
+            let cfg = verdigris_core::config::CompactionConfig {
+                trigger_pending_files: 2,
+                ..Default::default()
+            };
+            let metrics = CompactionMetrics::new();
+            scheduled_compaction_tick(
+                &s,
+                "logs",
+                &tokio::sync::Mutex::new(()),
+                &clock,
+                &cfg,
+                false,
+                &metrics,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(metrics.runs_total.load(Ordering::Relaxed), 1);
+            let manifest = ing.load_manifest().await.unwrap();
+            events.push(json!([
+                "compact",
+                manifest.compaction_gen,
+                manifest.files.iter().map(|f| &f.path).collect::<Vec<_>>()
+            ]));
+            let files = manifest
+                .files
+                .iter()
+                .map(IndexedFile::whole)
+                .collect::<Vec<_>>();
+            let rows = verdigris_query::engine::query_table_json(
+                s,
+                "logs",
+                &files,
+                "SELECT service, count(*) AS n FROM logs GROUP BY service ORDER BY service",
+                &QueryLimits::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                rows.iter().map(|r| r["n"].as_u64().unwrap()).sum::<u64>(),
+                80
+            );
+            events.push(json!(["query", rows]));
+            serde_json::to_vec(&events).unwrap()
+        }
+        let first = transcript(7).await;
+        assert_eq!(first, transcript(7).await);
+        assert_ne!(first, transcript(8).await);
+    }
+
+    #[tokio::test]
+    async fn serving_query_uses_injected_executor_for_rows_histogram_and_arrow() {
+        use verdigris_query::{
+            serving::{ArrowScan, JsonScan},
+            ScanExecutor,
+        };
+        #[derive(Default)]
+        struct Counting {
+            json: AtomicU64,
+            arrow: AtomicU64,
+        }
+        #[async_trait::async_trait]
+        impl ScanExecutor<JsonScan> for Counting {
+            async fn scan(&self, request: SqlRequest<'_>) -> anyhow::Result<Vec<Value>> {
+                assert!(!request.files.is_empty());
+                self.json.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![json!({"total": 1, "errors": 0})])
+            }
+        }
+        #[async_trait::async_trait]
+        impl ScanExecutor<ArrowScan> for Counting {
+            async fn scan(
+                &self,
+                _: SqlRequest<'_>,
+            ) -> anyhow::Result<verdigris_query::engine::ArrowOutput> {
+                self.arrow.fetch_add(1, Ordering::Relaxed);
+                Ok(verdigris_query::engine::ArrowOutput {
+                    bytes: vec![],
+                    rows: 1,
+                })
+            }
+        }
+        let s: Store = Arc::new(object_store::memory::InMemory::new());
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        let mut st = audit_test_state(s.clone(), tx);
+        let counter = Arc::new(Counting::default());
+        st.executor = counter.clone();
+        verdigris_ingest::Ingestor::new(s, st.table.as_str())
+            .ingest(
+                verdigris_ingest::generate::generate(5, 1, 0),
+                &st.cfg.routing,
+                st.cfg.ingest.batch_policy(),
+            )
+            .await
+            .unwrap();
+        for arrow in [false, true] {
+            let mut h = HeaderMap::new();
+            if arrow {
+                h.insert(
+                    ACCEPT,
+                    "application/vnd.apache.arrow.stream".parse().unwrap(),
+                );
+            }
+            let req = QueryReq {
+                sql: "SELECT * FROM t".into(),
+                tiers: vec![],
+                histogram: true,
+            };
+            assert!(h_query(State(st.clone()), h, None, Json(req)).await.is_ok());
+        }
+        assert_eq!(counter.json.load(Ordering::Relaxed), 3);
+        assert_eq!(counter.arrow.load(Ordering::Relaxed), 1);
     }
 
     fn audit_rec(i: i64) -> QueryRecord {
@@ -4451,13 +4654,33 @@ mod tests {
             tokens: Arc::new(tokio::sync::RwLock::new(TokensDoc::default())),
             metrics: Arc::new(HttpMetrics::new()),
             query_history: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
+            spend_cache: Default::default(),
             compaction: Arc::new(CompactionMetrics::new()),
             clock: Arc::new(verdigris_core::clock::SimClock::new(1_700_000_000_000)),
             store,
             query_cache: Arc::new(QueryCache::new(1024 * 1024)),
             dashboard_cache: None,
+            executor: Arc::new(DataFusionExecutor),
             audit_tx: tx,
         }
+    }
+
+    #[test]
+    fn service_p99_uses_measured_buckets_and_reports_overflow() {
+        let m = HttpMetrics::new();
+        assert!(m.http_latency()["p99UpperMs"].is_null());
+        for _ in 0..99 {
+            m.observe(8.0, 200);
+        }
+        m.observe(11_000.0, 503);
+        let measured = m.http_latency();
+        assert_eq!(measured["samples"], 100);
+        assert_eq!(measured["p99UpperMs"], 10.0);
+        m.observe(12_000.0, 200);
+        let overflow = m.http_latency();
+        assert_eq!(overflow["samples"], 101);
+        assert!(overflow["p99UpperMs"].is_null());
+        assert_eq!(overflow["overflowAboveMs"], 10_000.0);
     }
 
     #[tokio::test]
@@ -4484,6 +4707,10 @@ mod tests {
 
         let first = metrics(&st).await;
         assert_eq!(first["dashboardSnapshotHits"], 0);
+        assert_eq!(first["p99Source"], "unavailable");
+        assert_eq!(first.get("p99"), Some(&Value::Null));
+        assert_eq!(first["tiles"].get("p99"), Some(&Value::Null));
+        assert_eq!(first["serviceLatency"]["samples"], 0);
         let hit = metrics(&st).await;
         assert_eq!(hit["dashboardSnapshotHits"], 1);
         assert_eq!(first["ingestRate"], hit["ingestRate"]);
@@ -4556,6 +4783,7 @@ mod tests {
         };
         assert!(save_alerts_cas(&store, table, &doc, None).await.unwrap());
         let evaluator = AlertEvaluator {
+            executor: st.executor.clone(),
             store: store.clone(),
             table: st.table.clone(),
             alerts_lock: st.alerts_lock.clone(),
