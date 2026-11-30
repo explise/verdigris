@@ -1446,19 +1446,21 @@ async fn notify_webhook(url: &str, payload: Value) -> anyhow::Result<()> {
 /// ingest lock across the pass to avoid CAS thrash with local ingests (cross-
 /// replica writers are still resolved by the manifest CAS inside `compact`).
 #[allow(clippy::too_many_arguments)]
-async fn maybe_compact(
+async fn scheduled_compaction_tick(
     s: &Store,
     table: &str,
     ingest_lock: &tokio::sync::Mutex<()>,
     clock: &Arc<dyn Clock>,
-    target_bytes: u64,
-    trigger: usize,
-    max_merge_files: usize,
-    retired_grace_ms: u64,
+    cfg: &verdigris_core::config::CompactionConfig,
     minute_summaries: bool,
     metrics: &CompactionMetrics,
     phases: Option<&IngestPhaseMetrics>,
 ) -> anyhow::Result<()> {
+    clock
+        .sleep(cfg.interval_secs.max(1).saturating_mul(1_000))
+        .await;
+    let target_bytes = cfg.target_bytes();
+    let retired_grace_ms = cfg.retired_grace_ms();
     let ingestor = verdigris_ingest::Ingestor::new(s.clone(), table)
         .with_clock(clock.clone())
         .with_retired_grace_ms(retired_grace_ms)
@@ -1475,7 +1477,7 @@ async fn maybe_compact(
         .map(|(_, n)| *n)
         .max()
         .unwrap_or(0);
-    if max_tier_pending < trigger {
+    if max_tier_pending < cfg.trigger_pending_files {
         return Ok(()); // not enough small files yet to be worth a rewrite
     }
 
@@ -1484,7 +1486,7 @@ async fn maybe_compact(
     let mut passes = 0usize;
     for _ in 0..10_000 {
         let prepared = ingestor
-            .prepare_compaction(target_bytes, max_merge_files)
+            .prepare_compaction(target_bytes, cfg.max_merge_files_per_pass)
             .await?;
         let guard = {
             let _timer =
@@ -1811,7 +1813,7 @@ pub async fn serve_with_clock(
         evaluate_all(&evaluator).await;
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(15)).await;
+                evaluator.clock.sleep(15_000).await;
                 evaluate_all(&evaluator).await;
             }
         });
@@ -1830,19 +1832,13 @@ pub async fn serve_with_clock(
             let minute_summaries = state.cfg.ingest.minute_summaries;
             let clock = state.clock.clone();
             tokio::spawn(async move {
-                let target = ccfg.target_bytes();
-                let interval = Duration::from_secs(ccfg.interval_secs.max(1));
                 loop {
-                    tokio::time::sleep(interval).await;
-                    if let Err(e) = maybe_compact(
+                    if let Err(e) = scheduled_compaction_tick(
                         &s,
                         table.as_str(),
                         &lock,
                         &clock,
-                        target,
-                        ccfg.trigger_pending_files,
-                        ccfg.max_merge_files_per_pass,
-                        ccfg.retired_grace_ms(),
+                        &ccfg,
                         minute_summaries,
                         &cm,
                         phases.as_deref(),
@@ -3874,7 +3870,14 @@ mod tests {
 
         let lock = tokio::sync::Mutex::new(());
         let metrics = CompactionMetrics::new();
-        let target = 10 * 1024 * 1024;
+        let mut cfg = verdigris_core::config::CompactionConfig {
+            interval_secs: 12 * 3600,
+            trigger_pending_files: 10_000,
+            target_mib: 10,
+            max_merge_files_per_pass: 2,
+            ..Default::default()
+        };
+        let target = cfg.target_bytes();
         // Drive the production scheduler with `SimClock`, not the wall clock —
         // this is the point of the seam. A fixed non-zero start stands in for a
         // real epoch so `last_run_ms` is distinguishable from "never ran" (0).
@@ -3882,21 +3885,9 @@ mod tests {
             Arc::new(verdigris_core::clock::SimClock::new(1_700_000_000_000));
 
         // Trigger far above pending -> no-op; files and counters untouched.
-        maybe_compact(
-            &s,
-            "logs",
-            &lock,
-            &clock,
-            target,
-            10_000,
-            128,
-            verdigris_ingest::DEFAULT_RETIRED_GRACE_MS,
-            false,
-            &metrics,
-            None,
-        )
-        .await
-        .unwrap();
+        scheduled_compaction_tick(&s, "logs", &lock, &clock, &cfg, false, &metrics, None)
+            .await
+            .unwrap();
         assert_eq!(metrics.runs_total.load(Ordering::Relaxed), 0);
         assert_eq!(
             ing.load_manifest().await.unwrap().files.len(),
@@ -3904,23 +3895,12 @@ mod tests {
             "must not compact below the trigger"
         );
 
+        cfg.trigger_pending_files = 2;
         // Low trigger + tiny per-pass budget -> multiple bounded passes drain the
         // backlog fully; files shrink and metrics record one run.
-        maybe_compact(
-            &s,
-            "logs",
-            &lock,
-            &clock,
-            target,
-            2,
-            2,
-            verdigris_ingest::DEFAULT_RETIRED_GRACE_MS,
-            false,
-            &metrics,
-            None,
-        )
-        .await
-        .unwrap();
+        scheduled_compaction_tick(&s, "logs", &lock, &clock, &cfg, false, &metrics, None)
+            .await
+            .unwrap();
         let after = ing.load_manifest().await.unwrap().files.len();
         assert!(
             after < before,
@@ -3928,13 +3908,92 @@ mod tests {
         );
         assert_eq!(metrics.runs_total.load(Ordering::Relaxed), 1);
         assert!(metrics.files_merged_total.load(Ordering::Relaxed) > 0);
-        assert!(metrics.last_run_ms.load(Ordering::Relaxed) > 0);
+        assert_eq!(
+            metrics.last_run_ms.load(Ordering::Relaxed),
+            1_700_000_000_000 + 86_400_000
+        );
         // Fully drained: nothing left pending.
         assert_eq!(
             verdigris_ingest::pending_compaction_total(&ing.load_manifest().await.unwrap(), target),
             0,
             "bounded passes should drain the backlog"
         );
+    }
+
+    #[tokio::test]
+    async fn same_seed_replays_ingest_compaction_and_query() {
+        async fn transcript(seed: u64) -> Vec<u8> {
+            let clock: Arc<dyn Clock> = Arc::new(verdigris_core::clock::SimClock::new(1000));
+            let s: Store = Arc::new(
+                verdigris_storage::sim::SimObjectStore::new(clock.clone()).with_seed(seed),
+            );
+            let ing = verdigris_ingest::Ingestor::new(s.clone(), "logs").with_clock(clock.clone());
+            let mut events = Vec::new();
+            for i in 0..4 {
+                let written = ing
+                    .ingest(
+                        verdigris_ingest::generate::generate(20, seed + i, (i * 100_000) as i64),
+                        &Default::default(),
+                        BatchPolicy {
+                            max_rows: 20,
+                            max_bytes: usize::MAX,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                events.push(json!([
+                    "ingest",
+                    written.iter().map(|f| &f.path).collect::<Vec<_>>()
+                ]));
+            }
+            let cfg = verdigris_core::config::CompactionConfig {
+                trigger_pending_files: 2,
+                ..Default::default()
+            };
+            let metrics = CompactionMetrics::new();
+            scheduled_compaction_tick(
+                &s,
+                "logs",
+                &tokio::sync::Mutex::new(()),
+                &clock,
+                &cfg,
+                false,
+                &metrics,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(metrics.runs_total.load(Ordering::Relaxed), 1);
+            let manifest = ing.load_manifest().await.unwrap();
+            events.push(json!([
+                "compact",
+                manifest.compaction_gen,
+                manifest.files.iter().map(|f| &f.path).collect::<Vec<_>>()
+            ]));
+            let files = manifest
+                .files
+                .iter()
+                .map(IndexedFile::whole)
+                .collect::<Vec<_>>();
+            let rows = verdigris_query::engine::query_table_json(
+                s,
+                "logs",
+                &files,
+                "SELECT service, count(*) AS n FROM logs GROUP BY service ORDER BY service",
+                &QueryLimits::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                rows.iter().map(|r| r["n"].as_u64().unwrap()).sum::<u64>(),
+                80
+            );
+            events.push(json!(["query", rows]));
+            serde_json::to_vec(&events).unwrap()
+        }
+        let first = transcript(7).await;
+        assert_eq!(first, transcript(7).await);
+        assert_ne!(first, transcript(8).await);
     }
 
     fn audit_rec(i: i64) -> QueryRecord {
