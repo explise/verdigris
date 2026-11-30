@@ -1,0 +1,35 @@
+name: Compaction peak RSS on MinIO
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - bench/compaction/minio-rss.py
+      - .github/workflows/compaction-memory.yml
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_EC2_METADATA_DISABLED: 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build production CLI
+        run: cargo build --locked --release -p vdg
+      - name: Measure compact peak RSS on identical inputs
+        run: |
+          docker run --rm -d --name minio -p 127.0.0.1:19000:9000 cgr.dev/chainguard/minio@sha256:634c989a2f1029162fc2676c263caa181213b9410449968532f750a6fb77532d server /data
+          curl -fsS --retry 30 --retry-connrefused --retry-delay 1 http://127.0.0.1:19000/minio/health/ready
+          VDG_BIN="$PWD/target/release/vdg" python3 bench/compaction/minio-rss.py "$RUNNER_TEMP/compaction-rss.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: compaction-rss
+          path: ${{ runner.temp }}/compaction-rss.json
+          retention-days: 7
