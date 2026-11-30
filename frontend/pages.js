@@ -71,13 +71,13 @@
       const pills = [...view.querySelectorAll(".pill")];
       const scanEl = $("#scan"), dollarEl = $("#dollar"), chk = $("#chk");
       let gate = true;
-      let lastEstimate = null; // most recent real estimate, fed to the cold gate
+
       const selected = () => pills.filter((p) => p.classList.contains("sel")).map((p) => p.dataset.tier);
       async function recompute() {
         const qbox = view.querySelector("#q");
         // The real estimate prunes by the query's time window, so pass the query.
         const est = await api.estimate(selected(), qbox ? qbox.value : "");
-        lastEstimate = est;
+
         const scanGB = est.scanGB || 0, costUsd = est.costUsd || 0;
         scanEl.textContent = "~" + fmtBytes(scanGB);
         dollarEl.textContent = costUsd === 0 ? "~$0.00" : "~" + usd(costUsd);
@@ -109,12 +109,11 @@
       const histoEl = view.querySelector(".histo");
       const cntEl = view.querySelector(".count b");
       // Actually run the query in the box (DSL or SQL) and re-render results.
-      const runQuery = async () => {
-        const sql = qInput.value.trim();
+      const runQuery = async (sql, tiers, approval) => {
         if (!sql) return;
         run.textContent = "Running…";
         try {
-          const data = await api.queryLogs({ sql });
+          const data = await api.queryLogs({ sql, tiers, approval });
           this._data = data;
           rowsEl.innerHTML = data.rows.length
             ? data.rows.map((r, i) => rowHtml(r, i)).join("")
@@ -134,9 +133,17 @@
         }
       };
       run.addEventListener("click", async () => {
-        await recompute(); // refresh the real estimate for the current query before gating
-        if (gate && selected().includes("cold")) return showColdGate(runQuery, lastEstimate);
-        runQuery();
+        const sql = qInput.value.trim(), tiers = selected();
+        if (gate && tiers.includes("cold")) {
+          try {
+            const quote = await api.estimate(tiers, sql);
+            return showColdGate(() => runQuery(sql, tiers, quote.approval), quote);
+          } catch (err) {
+            rowsEl.textContent = String(err);
+            return;
+          }
+        }
+        runQuery(sql, tiers);
       });
       qInput.addEventListener("keydown", (e) => { if (e.key === "Enter") run.click(); });
       $("#lang").addEventListener("click", (ev) => { ev.target.textContent = ev.target.textContent === "SQL" ? "DSL" : "SQL"; });
@@ -179,7 +186,7 @@
     const restore = est ? fmtDuration(est.restoreMs || 0) : "—";
     scrim.innerHTML = `<div class="modal">
       <h3><span class="warnico">⚠</span> This query scans cold storage</h3>
-      <p>Selecting the <b>cold</b> tier restores from Glacier Flexible before it can be scanned. Cold logs are always queryable — but retrieval is billed by scanned-GB and isn't instant.</p>
+      <p>This estimate uses tier prices. The object store determines actual storage class and restore status.</p>
       <div class="modal-grid">
         <div class="mg"><div class="mk">Scans</div><div class="mv figure danger">${scan}</div></div>
         <div class="mg"><div class="mk">Retrieval cost</div><div class="mv figure danger">${cost}</div></div>
@@ -188,7 +195,7 @@
       </div>
       <div class="modal-actions">
         <button class="btn" id="m-cancel">Cancel</button>
-        <button class="btn primary" id="m-go" style="background:linear-gradient(160deg,var(--warn),#b8801f)">Restore &amp; run</button>
+        <button class="btn primary" id="m-go" style="background:linear-gradient(160deg,var(--warn),#b8801f)">Approve &amp; run</button>
       </div></div>`;
     scrim.classList.add("open");
     const close = () => { scrim.classList.remove("open"); scrim.innerHTML = ""; };
@@ -369,7 +376,7 @@
       const s = await api.storage();
       const tcard = (t, arrow) => `<div class="tier-card ${t.id}"><div class="topline"></div>
         <div class="tname"><span class="badge ${t.id}"><span class="dot" style="background:currentColor"></span>${t.name}</span></div>
-        <div class="tclass">${t.class}</div>
+        <div class="tclass">${t.class}${t.classSource === "tier_default" ? " (modeled)" : ""}</div>
         <div class="tbig">${fmtBytes(t.bytesGB)}</div>
         <div class="muted" style="font-size:11.5px;margin-bottom:8px">${t.age}</div>
         <div class="trow"><span>Objects</span><span>${t.objects}</span></div>

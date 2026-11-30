@@ -14,7 +14,7 @@ import type { Scope } from "./transport";
 import { json, send, queryTable, eventSourceUrl } from "./transport";
 import { mock } from "./mock";
 import type {
-  QueryResult, QueryStats, ActivityResult, EstimateResult, Metrics, Alert, NewAlert, Storage, Cost, Pipelines, Settings, LogRow, TierId,
+  QueryResult, QueryStats, ScanApproval, ActivityResult, EstimateResult, Metrics, Alert, NewAlert, Storage, Cost, Pipelines, Settings, LogRow, TierId,
 } from "./types";
 
 /** Backend rows carry attributes as a JSON string (`attrs_json`, the schema-
@@ -36,9 +36,9 @@ function normalizeTs(ts: unknown): string {
 }
 
 export interface Api {
-  queryLogs(opts: { sql: string; service?: string; tiers: TierId[] }): Promise<QueryResult>;
-  queryActivity(opts: { sql: string; tiers: TierId[] }): Promise<ActivityResult>;
-  estimate(tiers: TierId[]): Promise<EstimateResult>;
+  queryLogs(opts: { sql: string; service?: string; tiers: TierId[]; approval?: ScanApproval }): Promise<QueryResult>;
+  queryActivity(opts: { sql: string; tiers: TierId[]; approval?: ScanApproval }): Promise<ActivityResult>;
+  estimate(tiers: TierId[], sql?: string): Promise<EstimateResult>;
   tail(onMsg: (e: LogRow) => void, every?: number): { stop(): void };
   metrics(): Promise<Metrics>;
   alerts(): Promise<Alert[]>;
@@ -54,14 +54,14 @@ export function createApi(scope: Scope): Api {
   const live = !getConfig().useMocks;
 
   return {
-    async queryLogs({ sql, service, tiers }) {
+    async queryLogs({ sql, service, tiers, approval }) {
       if (!live) return mock.queryLogs(service);
       // One /v1/query round-trip returns { rows, stats, histogram } across either
       // wire — Arrow (columnar rows + stats/histogram in headers) or a JSON
       // envelope; the transport negotiates and normalizes that. Adapt rows here:
       // parse attrs_json → attrs, and normalize ts (Arrow: epoch ms; JSON: ISO).
       const { rows: raw, stats, wire } = await queryTable<LogRow & { attrs_json?: string }>(
-        "/query", scope, { sql, tiers, histogram: false },
+        "/query", scope, { sql, tiers, approval, histogram: false },
       );
       const rows: LogRow[] = raw.map((r) => ({
         ...r,
@@ -74,13 +74,13 @@ export function createApi(scope: Scope): Api {
         histogram: [],
       };
     },
-    queryActivity({ sql, tiers }) {
+    queryActivity({ sql, tiers, approval }) {
       return live
-        ? json<ActivityResult>("/query/activity", scope, { sql, tiers })
+        ? json<ActivityResult>("/query/activity", scope, { sql, tiers, approval })
         : mock.queryActivity();
     },
-    estimate(tiers) {
-      return live ? json<EstimateResult>("/query/estimate", scope, { tiers }) : mock.estimate(tiers);
+    estimate(tiers, sql) {
+      return live ? json<EstimateResult>("/query/estimate", scope, { tiers, sql }) : mock.estimate(tiers);
     },
     tail(onMsg, every) {
       // Mock mode: the in-memory ticker. Live mode: a real SSE stream from

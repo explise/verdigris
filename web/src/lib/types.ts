@@ -57,7 +57,12 @@ export interface ActivityResult {
   stats: { events: number; files: number; elapsedMs: number; engine: string };
 }
 
+export interface ScanApproval { token: string; asOfMs: number; }
+
 export interface EstimateResult {
+  approval?: ScanApproval;
+  restoreMs?: number;
+  classSource?: "tier_default";
   scanGB: number;
   costUsd: number;
   coldRestore: boolean;
@@ -95,7 +100,7 @@ export interface NewAlert {
 }
 
 export interface Tier {
-  id: TierId; name: string; class: string;
+  id: TierId; name: string; class: string; classSource?: "tier_default";
   bytesGB: number; objects: string; perMonth: number; age: string; pct: number;
 }
 export interface Storage {
