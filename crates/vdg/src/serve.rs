@@ -4163,6 +4163,74 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires the hosted MinIO fixture"]
+    async fn minio_alert_transitions_survive_restart_and_cas_conflict() {
+        let cfg = StorageConfig::S3 {
+            bucket: std::env::var("VERDIGRIS_S3_BUCKET").unwrap(),
+            endpoint: Some(std::env::var("VERDIGRIS_S3_ENDPOINT").unwrap()),
+            region: Some("us-east-1".into()),
+            allow_http: true,
+            access_key_id: Some(std::env::var("VERDIGRIS_S3_ACCESS_KEY").unwrap()),
+            secret_access_key: Some(std::env::var("VERDIGRIS_S3_SECRET_KEY").unwrap()),
+            prefix: None,
+        };
+        let table = "parity_alerts";
+        let store = verdigris_storage::build(&cfg).unwrap();
+        let clock = Arc::new(verdigris_core::clock::SimClock::new(1000));
+        let evaluator = || {
+            let (tx, _) = tokio::sync::mpsc::channel(1);
+            let state = audit_test_state(verdigris_storage::build(&cfg).unwrap(), tx);
+            AlertEvaluator {
+                store: state.store.clone(),
+                table: Arc::new(table.into()),
+                alerts_lock: state.alerts_lock.clone(),
+                limits: limits(&state),
+                clock: clock.clone(),
+                admission: state.admission.clone(),
+                query: state.cfg.query.clone(),
+                metrics: state.metrics.clone(),
+            }
+        };
+        let ing = verdigris_ingest::Ingestor::new(store.clone(), table);
+        let append = |seed| {
+            let records = verdigris_ingest::generate::generate(10, seed, 0);
+            let ing = &ing;
+            async move {
+                ing.ingest(records, &Default::default(), BatchPolicy::default())
+                    .await
+                    .unwrap();
+            }
+        };
+        append(1).await;
+        // A document written by an older process has no outbox or policy fields.
+        let legacy: AlertsDoc = serde_json::from_value(json!({"alerts":[{"rule":{
+            "id":"r", "name":"volume", "sql":"SELECT count(*) AS v FROM parity_alerts",
+            "comparator":"lt", "threshold":15, "webhook":"http://127.0.0.1/unused"},
+            "status": AlertStatus::initial(1000)}]}))
+        .unwrap();
+        assert!(save_alerts_cas(&store, table, &legacy, None).await.unwrap());
+        let (stale, version) = load_alerts_versioned(&store, table).await.unwrap();
+        evaluate_alert_pass(&evaluator()).await.unwrap();
+        assert!(!save_alerts_cas(&store, table, &stale, version)
+            .await
+            .unwrap());
+        clock.advance(86_400_000);
+        evaluate_alert_pass(&evaluator()).await.unwrap();
+        let fired = load_alerts(&store, table).await.unwrap();
+        assert_eq!(fired.pending_deliveries.len(), 1);
+        assert_eq!(fired.pending_deliveries[0].payload["state"], "firing");
+        append(2).await;
+        clock.advance(6 * 86_400_000);
+        evaluate_alert_pass(&evaluator()).await.unwrap();
+        evaluate_alert_pass(&evaluator()).await.unwrap();
+        let recovered = load_alerts(&store, table).await.unwrap();
+        assert_eq!(recovered.alerts[0].status.state, AlertState::Ok);
+        assert_eq!(recovered.pending_deliveries.len(), 2);
+        assert_eq!(recovered.pending_deliveries[1].payload["state"], "resolved");
+        assert_eq!(recovered.delivery_sequence, 2);
+    }
+
+    #[tokio::test]
     async fn alerts_cas_rejects_stale_writers() {
         let s: Store = Arc::new(object_store::memory::InMemory::new());
         let doc = AlertsDoc::default();

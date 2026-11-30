@@ -39,6 +39,8 @@ jobs:
           printf 'VERDIGRIS_S3_ENDPOINT=%s\n' "$endpoint" >> "$GITHUB_ENV"
       - name: Verify conditional writes and concurrent committed rows
         run: cargo test --locked -p verdigris-ingest --test minio_s3 -- --include-ignored
+      - name: Verify durable alert transitions across writer restarts
+        run: cargo test --locked -p vdg --features serve minio_alert_transitions_survive_restart_and_cas_conflict -- --ignored
       - name: Stop the fixture
         if: always()
         run: docker rm -f "$CAS_CONTAINER" >/dev/null || true
