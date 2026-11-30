@@ -108,6 +108,7 @@ export interface Cost {
   monthToDate: number; projected: number; lastMonth: number;
   breakdown: CostBreakdownItem[];
   spendSeries: number[];
+  spendDaysUtcMs?: number[];
   vsHosted: { ours: number; hosted: number };
   expensiveQueries: ExpensiveQuery[];
 }

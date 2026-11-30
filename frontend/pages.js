@@ -414,7 +414,7 @@
           <div class="grid cols-4" style="margin-bottom:16px">
             <div class="card stat"><div class="label">Month to date</div><div class="value">${usd(c.monthToDate)}</div><div class="delta flat">across all tiers</div></div>
             <div class="card stat"><div class="label">Projected</div><div class="value">${usd(c.projected)}</div><div class="delta ${c.projected > c.lastMonth ? "down" : "up"}">${c.projected > c.lastMonth ? "▲" : "▼"} vs ${usd(c.lastMonth)} last mo</div></div>
-            <div class="card stat"><div class="label">Glacier retrieval</div><div class="value">${usd(c.breakdown.find((b) => b.label.includes("retrieval")).usd)}</div><div class="delta flat">pay only when queried</div></div>
+            <div class="card stat"><div class="label">Glacier retrieval</div><div class="value">${usd(c.breakdown.find((b) => b.label.includes("retrieval"))?.usd ?? 0)}</div><div class="delta flat">pay only when queried</div></div>
             <div class="card stat" style="border-color:rgba(70,201,171,.3)"><div class="label">vs hosted SaaS (est)</div><div class="value" style="color:var(--copper-bright)">${savings}%</div><div class="delta up">cheaper · same volume</div></div>
           </div>
           <div class="grid cols-2" style="margin-bottom:16px">
@@ -426,10 +426,13 @@
               </div>
             </div>
             <div class="card pad-lg">
-              <div class="card-head"><h3>Daily spend</h3><span class="hint">last 30 days · $/day</span></div>
-              ${ch.area(c.spendSeries, { color: ch.C.copper, max: 4 })}
+              <div class="card-head"><h3>Estimated daily spend</h3><span class="hint">last 30 days · recorded UTC dates</span></div>
+              ${c.spendSeries.length < 2 ? '<div class="empty">no spend history yet</div>'
+                : c.spendDaysUtcMs ? ch.hbars(c.spendDaysUtcMs.map((ms, i) => ({
+                    name: new Date(ms).toISOString().slice(0, 10), value: c.spendSeries[i], label: usd(c.spendSeries[i]),
+                  })).reverse()) : ch.area(c.spendSeries, { color: ch.C.copper, max: 4 })}
               <div class="card-head" style="margin-top:18px"><h3>Sovereignty</h3></div>
-              <p class="muted" style="font-size:12.5px;line-height:1.6;margin:0">Every figure here is <b style="color:var(--ink)">your own AWS bill</b> — Verdigris charges no per-GB ingestion margin. Data never leaves <span class="mono" style="color:var(--copper)">s3://acme-logs-prod</span>.</p>
+              <p class="muted" style="font-size:12.5px;line-height:1.6;margin:0">Daily estimates combine a sample of active storage with retrieval estimates from recorded queries. Days without storage samples are omitted.</p>
             </div>
           </div>
           <div class="card pad-lg">

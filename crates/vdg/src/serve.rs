@@ -14,6 +14,8 @@
 //! `[auth]`) gates the `/v1/*` surface; the static frontend and `/config.json`
 //! stay open so the UI can boot pre-auth.
 
+mod spend;
+
 use std::collections::{HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fmt::Write as _;
@@ -130,6 +132,7 @@ struct AppState {
     /// CAS, so the audit trail survives restarts (the audit endpoint reads the
     /// persisted doc, which collects records from all replicas).
     query_history: Arc<tokio::sync::Mutex<VecDeque<QueryRecord>>>,
+    spend_cache: Arc<tokio::sync::Mutex<spend::Samples>>,
     /// Observability for the background auto-compaction scheduler. Updated by the
     /// scheduler task; read (with a live pending count) by `/v1/metrics`.
     compaction: Arc<CompactionMetrics>,
@@ -409,6 +412,8 @@ const AUDIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct AuditDoc {
     queries: Vec<QueryRecord>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    evicted_retrieval_usd: std::collections::BTreeMap<u64, f64>,
 }
 
 fn audit_path(table: &str) -> ObjPath {
@@ -447,13 +452,7 @@ async fn load_audit(s: &Store, table: &str) -> anyhow::Result<(AuditDoc, Option<
 async fn append_audit(s: &Store, table: &str, rec: QueryRecord) -> anyhow::Result<()> {
     for _ in 0..4 {
         let (mut doc, version) = load_audit(s, table).await?;
-        if rec.id.is_empty() || !doc.queries.iter().any(|r| r.id == rec.id) {
-            doc.queries.push(rec.clone());
-        }
-        if doc.queries.len() > QUERY_HISTORY_CAP {
-            let excess = doc.queries.len() - QUERY_HISTORY_CAP;
-            doc.queries.drain(..excess);
-        }
+        append_records_to_doc(&mut doc, vec![rec.clone()]);
         let bytes = serde_json::to_vec(&doc).context("serializing audit doc")?;
         let mode = match version {
             Some(v) => PutMode::Update(v),
@@ -497,20 +496,22 @@ struct AuditCache {
 /// Append records, de-duplicating by record id. Ids are unique per process and
 /// monotonic; empty ids are legacy records and are never matched against.
 fn append_records_to_doc(doc: &mut AuditDoc, records: Vec<QueryRecord>) {
-    let known: std::collections::HashSet<String> = doc
+    let mut known: std::collections::HashSet<String> = doc
         .queries
         .iter()
         .filter(|r| !r.id.is_empty())
         .map(|r| r.id.clone())
         .collect();
     for rec in records {
-        if rec.id.is_empty() || !known.contains(&rec.id) {
+        if rec.id.is_empty() || known.insert(rec.id.clone()) {
             doc.queries.push(rec);
         }
     }
     if doc.queries.len() > QUERY_HISTORY_CAP {
         let excess = doc.queries.len() - QUERY_HISTORY_CAP;
-        doc.queries.drain(..excess);
+        for old in doc.queries.drain(..excess) {
+            spend::retire_cost(&mut doc.evicted_retrieval_usd, &old);
+        }
     }
 }
 
@@ -1780,12 +1781,21 @@ pub async fn serve_with_clock(
         tokens: Arc::new(tokio::sync::RwLock::new(tokens_doc)),
         metrics: Arc::new(HttpMetrics::new()),
         query_history: Arc::new(tokio::sync::Mutex::new(boot_history)),
+        spend_cache: Default::default(),
         compaction: Arc::new(CompactionMetrics::new()),
         clock,
         store: query_store,
         query_cache,
         audit_tx,
     };
+
+    if role.serves_writes() {
+        tokio::spawn(spend::writer(
+            state.store.clone(),
+            state.table.clone(),
+            state.clock.clone(),
+        ));
+    }
 
     // Alert evaluator. On a writer role (the single manifest writer owns alert
     // state), seed illustrative rules the first time, evaluate once immediately
@@ -3280,7 +3290,8 @@ struct CostQuery {
 
 async fn h_cost(State(st): State<AppState>, Query(q): Query<CostQuery>) -> ApiResult {
     let days = q.days.unwrap_or(30).clamp(1, 3650);
-    let (_s, m) = manifest(&st).await?;
+    let (s, m) = manifest(&st).await?;
+    let by_tier = spend::monthly_by_tier(&m);
     let mut breakdown = Vec::new();
     let mut total = 0.0;
     for (tier, label) in [
@@ -3288,14 +3299,7 @@ async fn h_cost(State(st): State<AppState>, Query(q): Query<CostQuery>) -> ApiRe
         (Tier::Warm, "Warm storage (Glacier IR)"),
         (Tier::Cold, "Cold storage (Glacier Flex)"),
     ] {
-        let bytes: u64 = m
-            .files
-            .iter()
-            .filter(|f| f.tier == tier)
-            .map(|f| f.bytes)
-            .sum();
-        let usd =
-            (bytes as f64 / cost::GIB) * cost::storage_usd_per_gib_month(tier.default_class());
+        let usd = by_tier[tier.index()];
         total += usd;
         breakdown.push(json!({ "label": label, "usd": usd }));
     }
@@ -3327,13 +3331,16 @@ async fn h_cost(State(st): State<AppState>, Query(q): Query<CostQuery>) -> ApiRe
 
     // Storage is a monthly rate; project it over the selected window.
     let projected = total * days as f64 / 30.0;
+    let (spend_series, spend_days) =
+        spend::history(&s, &st.table, st.clock.now_millis(), days, &st.spend_cache).await?;
     Ok(Json(json!({
         "rangeDays": days,
         "monthToDate": total,
         "projected": projected,
         "lastMonth": total * 0.92,
         "breakdown": breakdown,
-        "spendSeries": [],
+        "spendSeries": spend_series,
+        "spendDaysUtcMs": spend_days,
         "vsHosted": { "ours": total, "hosted": hosted },
         "expensiveQueries": expensive,
     })))
@@ -4190,6 +4197,7 @@ mod tests {
             tokens: Arc::new(tokio::sync::RwLock::new(TokensDoc::default())),
             metrics: Arc::new(HttpMetrics::new()),
             query_history: Arc::new(tokio::sync::Mutex::new(VecDeque::new())),
+            spend_cache: Default::default(),
             compaction: Arc::new(CompactionMetrics::new()),
             clock: Arc::new(verdigris_core::clock::SimClock::new(1_700_000_000_000)),
             store,
