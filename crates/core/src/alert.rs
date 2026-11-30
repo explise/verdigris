@@ -110,6 +110,37 @@ impl AlertStatus {
 pub struct Alert {
     pub rule: AlertRule,
     pub status: AlertStatus,
+    #[serde(default)]
+    pub notifications: NotificationPolicy,
+}
+
+/// Persisted with the rule so a restart preserves silence and flap damping.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationPolicy {
+    pub silence_until_ms: u64,
+    pub renotify_interval_ms: u64,
+    last_queued_ms: Option<u64>,
+    deferred: bool,
+}
+
+impl NotificationPolicy {
+    /// Remember a suppressed transition and publish the current measured state
+    /// on the first eligible evaluation, even when the transition itself is old.
+    pub fn should_queue(&mut self, changed: bool, now: u64) -> bool {
+        self.deferred |= changed;
+        if !self.deferred
+            || now < self.silence_until_ms
+            || self
+                .last_queued_ms
+                .is_some_and(|t| now.saturating_sub(t) < self.renotify_interval_ms)
+        {
+            return false;
+        }
+        self.deferred = false;
+        self.last_queued_ms = Some(now);
+        true
+    }
 }
 
 /// The persisted alerting document (one per table).
@@ -117,6 +148,29 @@ pub struct Alert {
 pub struct AlertsDoc {
     #[serde(default)]
     pub alerts: Vec<Alert>,
+    /// Monotone across restarts, including when the outbox becomes empty.
+    #[serde(default)]
+    pub delivery_sequence: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_deliveries: Vec<WebhookDelivery>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WebhookDelivery {
+    pub sequence: u64,
+    pub rule_id: String,
+    pub url: String,
+    pub payload: serde_json::Value,
+    pub attempts: u32,
+    pub retry_at_ms: u64,
+}
+
+impl WebhookDelivery {
+    pub fn retry_after_failure(&mut self, now: u64) {
+        self.attempts = self.attempts.saturating_add(1);
+        let shift = self.attempts.saturating_sub(1).min(6);
+        self.retry_at_ms = now.saturating_add((15_000u64 << shift).min(900_000));
+    }
 }
 
 /// What happened at an evaluation — drives whether the shell notifies.
@@ -237,12 +291,31 @@ mod tests {
     }
 
     #[test]
+    fn silences_and_flap_damping_survive_reload() {
+        let mut policy = NotificationPolicy {
+            silence_until_ms: 60_000,
+            renotify_interval_ms: 600_000,
+            ..Default::default()
+        };
+        assert!(!policy.should_queue(true, 1000));
+        let mut policy: NotificationPolicy =
+            serde_json::from_slice(&serde_json::to_vec(&policy).unwrap()).unwrap();
+        assert!(policy.should_queue(false, 60_000));
+        let queued: Vec<_> = (2..=101)
+            .filter(|minute| policy.should_queue(true, minute * 60_000))
+            .collect();
+        assert_eq!(queued, vec![11, 21, 31, 41, 51, 61, 71, 81, 91, 101]);
+    }
+
+    #[test]
     fn doc_round_trips_through_json() {
         let doc = AlertsDoc {
             alerts: vec![Alert {
                 rule: rule(Comparator::Ge, 500.0),
                 status: AlertStatus::initial(0),
+                notifications: NotificationPolicy::default(),
             }],
+            ..Default::default()
         };
         let bytes = serde_json::to_vec(&doc).unwrap();
         let back: AlertsDoc = serde_json::from_slice(&bytes).unwrap();

@@ -198,7 +198,8 @@ computed from the manifest + cost model; a few series that require subsystems no
 | `GET /v1/pipelines` | `{ sources[], transforms[], throughput[], dropRate, ingestLag, parquetRolls }` — lag/rolls derived from the manifest. |
 | `GET /v1/settings` | `{ bucket, region, retentionDays, queryCompute, confirmColdScans, routing[] }` — from live config. |
 | `GET /metrics` | Prometheus text. `verdigris_alert_evaluations_total` counts rule outcomes (`completed`, `shed`, `failed`, `disabled`) in committed background passes. `verdigris_alert_evaluation_pass_failures_total` counts passes that stopped before committing. Alert creation has its own HTTP outcome. |
-| `GET /v1/alerts` | Persisted SQL alert rules and their latest evaluation state. |
+| `GET /v1/alerts` | Persisted SQL rules and their latest state, last successful evaluation time in epoch milliseconds (null before sampling), and staleness after three missed cadences. |
+| `PATCH /v1/alerts/{id}` | Update `silence_until_ms` (epoch ms, zero clears) or `renotify_interval_ms` (minimum time between queued notifications). Requires write access. |
 | `POST /v1/alerts` / `DELETE /v1/alerts/{id}` | Create or delete SQL alert rules. Both require the write role. |
 
 ---
@@ -213,3 +214,15 @@ computed from the manifest + cost model; a few series that require subsystems no
 | `404` | Read endpoint requested on an `ingest`-role node. |
 | `405` | Write endpoint requested on a `query`-role node. |
 | `500` | Internal error (storage/engine). |
+
+
+### Alert delivery
+
+The writer commits a webhook event with its alert transition. A separate worker
+retries non-2xx responses and transport failures with capped exponential backoff.
+Receivers can deduplicate retries using the stable `Idempotency-Key` header.
+A crash between a successful POST and its durable acknowledgement can cause a
+repeat delivery. Silences and renotify intervals apply when queuing new events.
+Events already committed remain deliverable. Once a suppressed transition is
+eligible, the next successful evaluation queues its current value. A receiver
+that stays unavailable retains pending events in the table's alerts document.
