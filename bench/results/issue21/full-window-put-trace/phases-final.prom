@@ -1,0 +1,95 @@
+# HELP verdigris_http_requests_total HTTP requests by status class.
+# TYPE verdigris_http_requests_total counter
+verdigris_http_requests_total{class="2xx"} 610
+verdigris_http_requests_total{class="4xx"} 0
+verdigris_http_requests_total{class="5xx"} 0
+verdigris_http_requests_total{class="other"} 0
+# HELP verdigris_http_request_duration_seconds Request latency.
+# TYPE verdigris_http_request_duration_seconds histogram
+verdigris_http_request_duration_seconds_bucket{le="0.005"} 11
+verdigris_http_request_duration_seconds_bucket{le="0.01"} 11
+verdigris_http_request_duration_seconds_bucket{le="0.025"} 19
+verdigris_http_request_duration_seconds_bucket{le="0.05"} 20
+verdigris_http_request_duration_seconds_bucket{le="0.1"} 20
+verdigris_http_request_duration_seconds_bucket{le="0.25"} 377
+verdigris_http_request_duration_seconds_bucket{le="0.5"} 534
+verdigris_http_request_duration_seconds_bucket{le="1"} 556
+verdigris_http_request_duration_seconds_bucket{le="2.5"} 579
+verdigris_http_request_duration_seconds_bucket{le="5"} 605
+verdigris_http_request_duration_seconds_bucket{le="10"} 610
+verdigris_http_request_duration_seconds_bucket{le="+Inf"} 610
+verdigris_http_request_duration_seconds_sum 294.19
+verdigris_http_request_duration_seconds_count 610
+# HELP verdigris_ingest_records_total Log records accepted by ingest.
+# TYPE verdigris_ingest_records_total counter
+verdigris_ingest_records_total 4730000
+# HELP verdigris_queries_total Queries executed.
+# TYPE verdigris_queries_total counter
+verdigris_queries_total 117
+# HELP verdigris_alert_evaluations_total Rules by outcome in committed background passes.
+# TYPE verdigris_alert_evaluations_total counter
+verdigris_alert_evaluations_total{outcome="completed"} 12
+verdigris_alert_evaluations_total{outcome="shed"} 0
+verdigris_alert_evaluations_total{outcome="failed"} 0
+verdigris_alert_evaluations_total{outcome="disabled"} 0
+# HELP verdigris_alert_evaluation_pass_failures_total Uncommitted background evaluation passes.
+# TYPE verdigris_alert_evaluation_pass_failures_total counter
+verdigris_alert_evaluation_pass_failures_total 0
+# TYPE verdigris_ingest_phase_observations_total counter
+# TYPE verdigris_ingest_phase_microseconds_total counter
+# TYPE verdigris_ingest_phase_microseconds_max gauge
+# TYPE verdigris_ingest_manifest_payload_bytes_total counter
+verdigris_ingest_manifest_payload_bytes_total 719221063
+# TYPE verdigris_ingest_manifest_cas_conflicts_total counter
+verdigris_ingest_manifest_cas_conflicts_total 0
+verdigris_ingest_phase_observations_total{phase="parse"} 473
+verdigris_ingest_phase_microseconds_total{phase="parse"} 7825850
+verdigris_ingest_phase_microseconds_max{phase="parse"} 41998
+verdigris_ingest_phase_observations_total{phase="encode"} 1419
+verdigris_ingest_phase_microseconds_total{phase="encode"} 8123696
+verdigris_ingest_phase_microseconds_max{phase="encode"} 25190
+verdigris_ingest_phase_observations_total{phase="object_put"} 1419
+verdigris_ingest_phase_microseconds_total{phase="object_put"} 15877788
+verdigris_ingest_phase_microseconds_max{phase="object_put"} 205040
+verdigris_ingest_phase_observations_total{phase="lock_wait"} 473
+verdigris_ingest_phase_microseconds_total{phase="lock_wait"} 150830748
+verdigris_ingest_phase_microseconds_max{phase="lock_wait"} 5043805
+verdigris_ingest_phase_observations_total{phase="trigram_merge"} 473
+verdigris_ingest_phase_microseconds_total{phase="trigram_merge"} 47014769
+verdigris_ingest_phase_microseconds_max{phase="trigram_merge"} 3659318
+verdigris_ingest_phase_observations_total{phase="trigram_get_decode"} 473
+verdigris_ingest_phase_microseconds_total{phase="trigram_get_decode"} 8450844
+verdigris_ingest_phase_microseconds_max{phase="trigram_get_decode"} 144934
+verdigris_ingest_phase_observations_total{phase="trigram_insert"} 473
+verdigris_ingest_phase_microseconds_total{phase="trigram_insert"} 4416
+verdigris_ingest_phase_microseconds_max{phase="trigram_insert"} 646
+verdigris_ingest_phase_observations_total{phase="trigram_serialize"} 473
+verdigris_ingest_phase_microseconds_total{phase="trigram_serialize"} 19177383
+verdigris_ingest_phase_microseconds_max{phase="trigram_serialize"} 74789
+verdigris_ingest_phase_observations_total{phase="trigram_put"} 473
+verdigris_ingest_phase_microseconds_total{phase="trigram_put"} 18687448
+verdigris_ingest_phase_microseconds_max{phase="trigram_put"} 3602446
+verdigris_ingest_phase_observations_total{phase="manifest_load"} 473
+verdigris_ingest_phase_microseconds_total{phase="manifest_load"} 6120629
+verdigris_ingest_phase_microseconds_max{phase="manifest_load"} 74818
+verdigris_ingest_phase_observations_total{phase="manifest_read"} 473
+verdigris_ingest_phase_microseconds_total{phase="manifest_read"} 1938936
+verdigris_ingest_phase_microseconds_max{phase="manifest_read"} 56875
+verdigris_ingest_phase_observations_total{phase="manifest_decode"} 473
+verdigris_ingest_phase_microseconds_total{phase="manifest_decode"} 4174927
+verdigris_ingest_phase_microseconds_max{phase="manifest_decode"} 20978
+verdigris_ingest_phase_observations_total{phase="manifest_serialize"} 473
+verdigris_ingest_phase_microseconds_total{phase="manifest_serialize"} 1590734
+verdigris_ingest_phase_microseconds_max{phase="manifest_serialize"} 7431
+verdigris_ingest_phase_observations_total{phase="manifest_put"} 473
+verdigris_ingest_phase_microseconds_total{phase="manifest_put"} 13473300
+verdigris_ingest_phase_microseconds_max{phase="manifest_put"} 4895013
+verdigris_ingest_phase_observations_total{phase="manifest_cas"} 473
+verdigris_ingest_phase_microseconds_total{phase="manifest_cas"} 15065171
+verdigris_ingest_phase_microseconds_max{phase="manifest_cas"} 4898192
+verdigris_ingest_phase_observations_total{phase="compact_lock_wait"} 16
+verdigris_ingest_phase_microseconds_total{phase="compact_lock_wait"} 4172936
+verdigris_ingest_phase_microseconds_max{phase="compact_lock_wait"} 1614862
+verdigris_ingest_phase_observations_total{phase="compact_pass"} 16
+verdigris_ingest_phase_microseconds_total{phase="compact_pass"} 3634248
+verdigris_ingest_phase_microseconds_max{phase="compact_pass"} 324304
