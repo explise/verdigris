@@ -89,7 +89,7 @@ while (start := stream.find("{", offset)) >= 0:
 }
 start_put_trace() {
 # Scope server tracing to the measurement window. Never use verbose output.
-docker run -d --name "$nonce-trace" --network "$net" --log-opt max-size=8m --log-opt max-file=1 \
+docker run -d --name "$nonce-trace" --network "$net" --log-driver json-file --log-opt max-size=8m --log-opt max-file=4 \
   -e MC_HOST_local=http://minioadmin:minioadmin@minio:9000 "$mc" \
   --json admin trace local >/dev/null
 # Prove the pinned client is receiving the PUT stream before starting timed load.
@@ -245,4 +245,22 @@ python3 -B bench/loadgen/check-sustained.py snapshot --url "$url" --table logs "
 python3 -B bench/loadgen/check-sustained.py verify --run "$out/run.json" --before "$out/before.json" \
   --after "$out/after.json" --out "$out/recovery.json"
 
-test -s "$out/minio-put-trace.jsonl"
+python3 - "$out" <<'TRACE_COVERAGE'
+import json
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1])
+with (root / "minio-put-trace.jsonl").open() as trace:
+    records = [json.loads(line) for line in trace]
+manifest = [event for event in records if event["path"].endswith("/_metadata/manifest.json")]
+phases = (root / "phases-final.prom").read_text()
+commit_puts = int(re.search(
+    r'^verdigris_ingest_phase_observations_total\{phase="manifest_put"\} (\d+)$',
+    phases, re.MULTILINE,
+)[1])
+print(f"traced manifest PUTs={len(manifest)}, recorded foreground manifest PUTs={commit_puts}")
+assert any(event["path"].endswith("/_trace_probe") for event in records), "trace beginning was lost"
+assert commit_puts > 0 and len(manifest) >= commit_puts, "trace does not cover foreground commit count"
+TRACE_COVERAGE
