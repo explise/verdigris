@@ -1271,6 +1271,7 @@ async fn save_alerts_cas(
 
 /// Retry budget for alert-doc CAS commits under contention.
 const ALERTS_CAS_RETRIES: usize = 4;
+const ALERT_CADENCE_MS: u64 = 15_000;
 
 async fn admit_alert_query(
     admission: &Admission,
@@ -1354,8 +1355,7 @@ async fn evaluate_alert_pass(st: &AlertEvaluator) -> anyhow::Result<()> {
         let files: Vec<IndexedFile> = m.files.iter().map(IndexedFile::whole).collect();
         let now = st.clock.now_millis();
         let (mut completed, mut shed, mut failed, mut disabled) = (0, 0, 0, 0);
-        // Webhooks for this pass, held until the state they announce is committed.
-        let mut notifications: Vec<(String, Value)> = Vec::new();
+
         for a in doc.alerts.iter_mut() {
             if !a.rule.enabled {
                 disabled += 1;
@@ -1387,20 +1387,31 @@ async fn evaluate_alert_pass(st: &AlertEvaluator) -> anyhow::Result<()> {
             let (next, transition) = alert::evaluate(&a.rule, &a.status, value, now);
             a.status = next;
             completed += 1;
-            if matches!(transition, Transition::Fired | Transition::Resolved) {
+            if a.rule.webhook.is_some()
+                && a.notifications
+                    .should_queue(transition != Transition::Unchanged, now)
+            {
                 tracing::info!(rule = %a.rule.name, ?transition, value, "alert transition");
                 if let Some(url) = a.rule.webhook.clone() {
-                    let firing = matches!(transition, Transition::Fired);
-                    notifications.push((
+                    let firing = next.state == AlertState::Firing;
+                    doc.delivery_sequence = doc
+                        .delivery_sequence
+                        .checked_add(1)
+                        .context("alert delivery sequence exhausted")?;
+                    doc.pending_deliveries.push(alert::WebhookDelivery {
+                        sequence: doc.delivery_sequence,
+                        rule_id: a.rule.id.clone(),
                         url,
-                        json!({
+                        attempts: 0,
+                        retry_at_ms: now,
+                        payload: json!({
                             "alert": a.rule.name,
                             "severity": a.rule.severity,
                             "state": if firing { "firing" } else { "resolved" },
                             "value": value,
                             "threshold": a.rule.threshold,
                         }),
-                    ));
+                    });
                 }
             }
         }
@@ -1418,26 +1429,71 @@ async fn evaluate_alert_pass(st: &AlertEvaluator) -> anyhow::Result<()> {
         st.metrics
             .alert_disabled
             .fetch_add(disabled, Ordering::Relaxed);
-        for (url, payload) in notifications {
-            tokio::spawn(async move {
-                if let Err(e) = notify_webhook(&url, payload).await {
-                    tracing::warn!(error = %e, "alert webhook failed");
-                }
-            });
-        }
         return Ok(());
     }
     anyhow::bail!("alert evaluation commit failed after retries under contention")
 }
 
-async fn notify_webhook(url: &str, payload: Value) -> anyhow::Result<()> {
-    reqwest::Client::new()
-        .post(url)
-        .json(&payload)
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await?;
+/// Send committed transitions in order for each rule. Retries of one failing
+/// destination leave other rules eligible. A crash after POST and before CAS
+/// resends the same idempotency key on the next pass.
+async fn deliver_webhooks(
+    s: &Store,
+    table: &str,
+    clock: &dyn Clock,
+    client: &reqwest::Client,
+) -> anyhow::Result<()> {
+    let doc = load_alerts(s, table).await?;
+    let mut seen = std::collections::HashSet::new();
+    let now = clock.now_millis();
+    for delivery in doc
+        .pending_deliveries
+        .iter()
+        .filter(|d| seen.insert(d.rule_id.as_str()) && d.retry_at_ms <= now)
+        .take(32)
+    {
+        let key = format!("vdg-{}-{}", auth::hash_token(table), delivery.sequence);
+        let response = client
+            .post(&delivery.url)
+            .header("Idempotency-Key", key)
+            .json(&delivery.payload)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+        let delivered = response.is_ok_and(|r| r.status().is_success());
+        record_webhook_result(s, table, delivery, delivered, clock.now_millis()).await?;
+    }
     Ok(())
+}
+
+async fn record_webhook_result(
+    s: &Store,
+    table: &str,
+    delivery: &alert::WebhookDelivery,
+    delivered: bool,
+    now: u64,
+) -> anyhow::Result<()> {
+    for _ in 0..ALERTS_CAS_RETRIES {
+        let (mut doc, base) = load_alerts_versioned(s, table).await?;
+        let Some(i) = doc
+            .pending_deliveries
+            .iter()
+            .position(|d| d.sequence == delivery.sequence)
+        else {
+            return Ok(());
+        };
+        if delivered {
+            doc.pending_deliveries.remove(i);
+        } else if doc.pending_deliveries[i].attempts == delivery.attempts {
+            doc.pending_deliveries[i].retry_after_failure(now);
+        } else {
+            return Ok(());
+        }
+        if save_alerts_cas(s, table, &doc, base).await? {
+            return Ok(());
+        }
+    }
+    anyhow::bail!("alert delivery result could not be committed after retries")
 }
 
 /// One compaction-scheduler tick. Reads the manifest, and if any single tier has
@@ -1532,7 +1588,7 @@ async fn seed_example_alerts(
     clock: &Arc<dyn Clock>,
 ) -> anyhow::Result<()> {
     let _g = lock.lock().await;
-    let (existing, base) = load_alerts_versioned(s, table).await?;
+    let (mut existing, base) = load_alerts_versioned(s, table).await?;
     if !existing.alerts.is_empty() {
         return Ok(());
     }
@@ -1550,32 +1606,29 @@ async fn seed_example_alerts(
                 enabled: true,
             },
             status: AlertStatus::initial(now),
+            notifications: Default::default(),
         };
-    let doc = AlertsDoc {
-        alerts: vec![
-            mk(
-                "seed-error-volume",
-                "High error volume",
-                format!("SELECT count(*) AS v FROM {table} WHERE level = 'ERROR'"),
-                Comparator::Gt,
-                1000.0,
-                "critical",
-            ),
-            mk(
-                "seed-auth-5xx",
-                "Auth 5xx surge",
-                format!(
-                    "SELECT count(*) AS v FROM {table} WHERE service = 'auth' AND status >= 500"
-                ),
-                Comparator::Gt,
-                100_000.0,
-                "warning",
-            ),
-        ],
-    };
+    existing.alerts = vec![
+        mk(
+            "seed-error-volume",
+            "High error volume",
+            format!("SELECT count(*) AS v FROM {table} WHERE level = 'ERROR'"),
+            Comparator::Gt,
+            1000.0,
+            "critical",
+        ),
+        mk(
+            "seed-auth-5xx",
+            "Auth 5xx surge",
+            format!("SELECT count(*) AS v FROM {table} WHERE service = 'auth' AND status >= 500"),
+            Comparator::Gt,
+            100_000.0,
+            "warning",
+        ),
+    ];
     // CAS with the loaded (empty/absent) version: if another replica seeded
     // first, the conflict is a no-op — their seed stands.
-    save_alerts_cas(s, table, &doc, base).await?;
+    save_alerts_cas(s, table, &existing, base).await?;
     Ok(())
 }
 
@@ -1808,6 +1861,25 @@ pub async fn serve_with_clock(
             query: state.cfg.query.clone(),
             metrics: state.metrics.clone(),
         };
+        let delivery_store = state.store.clone();
+        let delivery_table = state.table.clone();
+        let delivery_clock = state.clock.clone();
+        tokio::spawn(async move {
+            let client = reqwest::Client::new();
+            loop {
+                if let Err(e) = deliver_webhooks(
+                    &delivery_store,
+                    &delivery_table,
+                    delivery_clock.as_ref(),
+                    &client,
+                )
+                .await
+                {
+                    tracing::warn!(error = %e, "alert delivery pass failed");
+                }
+                delivery_clock.sleep(ALERT_CADENCE_MS).await;
+            }
+        });
         evaluate_all(&evaluator).await;
         tokio::spawn(async move {
             loop {
@@ -1893,7 +1965,10 @@ pub async fn serve_with_clock(
             .route("/v1/query/estimate", post(h_estimate))
             .route("/v1/metrics", get(h_metrics))
             .route("/v1/alerts", get(h_alerts).post(h_alert_create))
-            .route("/v1/alerts/{id}", delete(h_alert_delete))
+            .route(
+                "/v1/alerts/{id}",
+                delete(h_alert_delete).patch(h_alert_notifications),
+            )
             .route("/v1/storage/tiers", get(h_storage))
             .route("/v1/cost", get(h_cost))
             .route("/v1/pipelines", get(h_pipelines))
@@ -2062,7 +2137,7 @@ fn required_role(method: &Method, path: &str) -> AuthRole {
         Method::POST if path == "/v1/ingest" || path == "/v1/otlp/logs" || path == "/v1/alerts" => {
             AuthRole::ReadWrite
         }
-        Method::DELETE if path.starts_with("/v1/alerts/") => AuthRole::ReadWrite,
+        Method::PATCH | Method::DELETE if path.starts_with("/v1/alerts/") => AuthRole::ReadWrite,
         _ => AuthRole::ReadOnly,
     }
 }
@@ -3367,6 +3442,10 @@ async fn h_alerts(State(st): State<AppState>) -> ApiResult {
                 "cond": format!("{}  {} {}", a.rule.sql, a.rule.comparator.symbol(), fmt_num(a.rule.threshold)),
                 "value": fmt_num(a.status.value),
                 "since": since,
+                "silence_until_ms": a.notifications.silence_until_ms,
+                "renotify_interval_ms": a.notifications.renotify_interval_ms,
+                "last_eval_at": (a.status.last_eval_ms != 0).then_some(a.status.last_eval_ms),
+                "stale": a.rule.enabled && now.saturating_sub(if a.status.last_eval_ms == 0 { a.status.since_ms } else { a.status.last_eval_ms }) > 3 * ALERT_CADENCE_MS,
                 "channel": channel,
                 "enabled": a.rule.enabled,
             })
@@ -3442,12 +3521,45 @@ async fn h_alert_create(
         doc.alerts.push(Alert {
             rule: rule.clone(),
             status,
+            notifications: alert::NotificationPolicy::default(),
         });
         if save_alerts_cas(&s, st.table.as_str(), &doc, base).await? {
             return Ok((StatusCode::CREATED, Json(json!({ "id": id }))).into_response());
         }
     }
     Err(anyhow::anyhow!("alert create failed after retries under contention").into())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotificationPatch {
+    silence_until_ms: Option<u64>,
+    renotify_interval_ms: Option<u64>,
+}
+
+async fn h_alert_notifications(
+    State(st): State<AppState>,
+    AxPath(id): AxPath<String>,
+    Json(patch): Json<NotificationPatch>,
+) -> ApiResult {
+    let s = store(&st)?;
+    let _guard = st.alerts_lock.lock().await;
+    for _ in 0..ALERTS_CAS_RETRIES {
+        let (mut doc, base) = load_alerts_versioned(&s, st.table.as_str()).await?;
+        let Some(a) = doc.alerts.iter_mut().find(|a| a.rule.id == id) else {
+            return Err(AppError::with_status(StatusCode::NOT_FOUND, "unknown alert"));
+        };
+        if let Some(until) = patch.silence_until_ms {
+            a.notifications.silence_until_ms = until;
+        }
+        if let Some(interval) = patch.renotify_interval_ms {
+            a.notifications.renotify_interval_ms = interval;
+        }
+        if save_alerts_cas(&s, st.table.as_str(), &doc, base).await? {
+            return Ok(Json(json!({ "id": id })));
+        }
+    }
+    Err(anyhow::anyhow!("alert update failed after retries under contention").into())
 }
 
 async fn h_alert_delete(State(st): State<AppState>, AxPath(id): AxPath<String>) -> ApiResult {
@@ -3970,6 +4082,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn webhook_retries_keep_the_committed_key_across_restart() {
+        use axum::extract::State;
+        use verdigris_core::clock::SimClock;
+        type Attempts = Arc<tokio::sync::Mutex<Vec<String>>>;
+        async fn receiver(State(keys): State<Attempts>, h: HeaderMap) -> StatusCode {
+            let mut keys = keys.lock().await;
+            keys.push(h["Idempotency-Key"].to_str().unwrap().to_owned());
+            if keys.len() <= 3 {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::NO_CONTENT
+            }
+        }
+        let keys = Attempts::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route("/", post(receiver))
+            .with_state(keys.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let s: Store = Arc::new(object_store::memory::InMemory::new());
+        let clock = SimClock::new(100);
+        let client = reqwest::Client::new();
+        let delivery = alert::WebhookDelivery {
+            sequence: 1,
+            rule_id: "r".into(),
+            url,
+            attempts: 0,
+            retry_at_ms: 100,
+            payload: json!({"state":"firing"}),
+        };
+        let doc = AlertsDoc {
+            delivery_sequence: 1,
+            pending_deliveries: vec![delivery],
+            ..Default::default()
+        };
+        deliver_webhooks(&s, "logs", &clock, &client).await.unwrap();
+        assert!(keys.lock().await.is_empty());
+        assert!(save_alerts_cas(&s, "logs", &doc, None).await.unwrap());
+        for attempts in 1..=3 {
+            deliver_webhooks(&s, "logs", &clock, &client).await.unwrap();
+            let reloaded = load_alerts(&s, "logs").await.unwrap();
+            let event = &reloaded.pending_deliveries[0];
+            assert_eq!(event.attempts, attempts);
+            deliver_webhooks(&s, "logs", &clock, &client).await.unwrap();
+            assert_eq!(keys.lock().await.len(), attempts as usize);
+            clock.advance(event.retry_at_ms - clock.now_millis());
+        }
+        deliver_webhooks(&s, "logs", &clock, &client).await.unwrap();
+        assert!(load_alerts(&s, "logs")
+            .await
+            .unwrap()
+            .pending_deliveries
+            .is_empty());
+        let keys = keys.lock().await;
+        assert_eq!(keys.len(), 4);
+        assert!(keys.iter().all(|key| key == &keys[0]));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn alerts_cas_rejects_stale_writers() {
         let s: Store = Arc::new(object_store::memory::InMemory::new());
         let doc = AlertsDoc::default();
@@ -4288,8 +4461,10 @@ mod tests {
                     enabled,
                 },
                 status: AlertStatus::initial(0),
+                notifications: Default::default(),
             })
             .collect(),
+            ..Default::default()
         };
         assert!(save_alerts_cas(&store, table, &doc, None).await.unwrap());
         let evaluator = AlertEvaluator {
