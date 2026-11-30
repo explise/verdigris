@@ -11,79 +11,32 @@
 
 ## Status snapshot
 
-The **local, single-node loop is real and works end to end**: logs come in over
-HTTP/OTLP, get routed by severity to hot/warm/cold prefixes, are written as zstd
-Parquet with a JSON manifest, compacted, queried in place by DataFusion (no
-rehydration), cost-estimated before a cold scan, and served to a browser UI — all
-from one `vdg` binary, deployable by one `helm install`. Build steps 1–6 of the
-7-step plan in `CLAUDE.md` are substantially done; step 7 (frontend) has a wired
-prototype plus a production `web/` rebuild.
+Reviewed 2026-11-30 against merged `main`, the published benchmarks, and
+[the product parity scorecard](https://github.com/explise/verdigris/issues/34).
+Verdigris is an alpha self-hosted log engine. One `vdg` binary can ingest events,
+write Parquet to a local filesystem or object store, and serve SQL, HTTP, and a
+browser UI. The Helm chart also supports one ingest writer and multiple query
+replicas. See the [live homepage and docs](https://explise.github.io/verdigris/)
+and the [frontend status](web/STATUS.md).
 
-What it is **not yet**: a multi-tenant, durable, observable, published product. The
-"hard 20%" that `CLAUDE.md` flagged — real Iceberg, fast text search, a finished DST
-harness — is exactly where the gaps still are, plus the operational surface (auth
-beyond a shared token, alerting, self-metrics, ingest durability) that any team
-would demand before pointing production traffic at it. Nothing is published (every
-crate is `publish = false`), and the deploy image is a local `repository: verdigris`
-placeholder.
+| Area | Available on main | Remaining |
+| --- | --- | --- |
+| Ingest | HTTP JSON/NDJSON and OTLP/HTTP JSON, request limits, backpressure, and acknowledgement after Parquet and manifest commit. | The ten-minute ingest and visibility acceptance gate, and multi-writer HA. [#21](https://github.com/explise/verdigris/issues/21) · [#19](https://github.com/explise/verdigris/issues/19) |
+| Storage | Content-addressed Parquet, conditional manifest commits, severity routing, and background compaction with delayed reclamation. | Regional S3 calibration, Glacier restore coverage, orphan GC, and catalog scale. [#11](https://github.com/explise/verdigris/issues/11) · [#50](https://github.com/explise/verdigris/issues/50) · [#18](https://github.com/explise/verdigris/issues/18) |
+| Query | DataFusion SQL and log search, JSON and Arrow IPC, trace lookup, tier-aware estimates and execution, rows-first explorer, and live tail. | Measured 20M latency and mixed-load targets, broader live-tail guarantees, general rollups, typed attributes, and OTLP span ingest. [#22](https://github.com/explise/verdigris/issues/22) · [#26](https://github.com/explise/verdigris/issues/26) · [#82](https://github.com/explise/verdigris/issues/82) · [#62](https://github.com/explise/verdigris/issues/62) · [#24](https://github.com/explise/verdigris/issues/24) |
+| Access and operations | Revocable role-based tokens, persisted query history, SQL alerts with webhooks, Prometheus service metrics, and a Grafana datasource. | Tenant isolation, OIDC, reliable alert delivery, daily spend history, and actual latency for the dashboard p99 tile. [#33](https://github.com/explise/verdigris/issues/33) [#28](https://github.com/explise/verdigris/issues/28) · [#27](https://github.com/explise/verdigris/issues/27) |
+| Adoption | Public homepage and guides, source builds, Dockerfile and Helm deployment, reproducible 1M and 20M comparison reports. | Versioned packages, release and upgrade process, and measured onboarding. [#4](https://github.com/explise/verdigris/issues/4) |
 
-### Done
+Two merged features are **opt-in**. Exact minute summaries cover a specific
+aggregation in the JSON API and fall back to Parquet when coverage is incomplete.
+Dashboard snapshot reuse shares exact aggregates for an unchanged manifest
+snapshot. General metrics-from-logs and the default mixed-load gate are still
+open. [Minute summaries](https://github.com/explise/verdigris/pull/93) ·
+[Dashboard reuse](https://github.com/explise/verdigris/pull/91)
 
-- [x] **Ingest → Parquet → store** — `Ingestor::ingest` routes by severity, batches
-  per tier, writes content-addressed zstd Parquet (`crates/ingest/src/lib.rs`,
-  `encode.rs`, `schema.rs`).
-- [x] **Native OTLP/HTTP JSON logs** — `crates/ingest/src/otlp.rs` + `POST /v1/otlp/logs`
-  (`crates/vdg/src/serve.rs`). JSON only, no protobuf/gRPC.
-- [x] **HTTP ingest** — `POST /v1/ingest` accepts NDJSON / object / array; bad lines
-  skipped and counted (`serve.rs` `h_ingest`).
-- [x] **Query in place (DataFusion + Arrow)** — `ListingTable` over the `object_store`
-  seam, no rehydration; JSON **and** Arrow-IPC output with `Utf8View`→`Utf8` down-cast
-  for broad decoder compatibility (`crates/query/src/engine.rs`).
-- [x] **Search DSL → SQL** — `service:auth status>=500 | last 1h` compiles to SQL; raw
-  SQL passes through (`crates/core/src/search.rs`).
-- [x] **Tiering** — write-time severity routing + `core::lifecycle` policy generation;
-  `vdg lifecycle --apply` really PUTs the S3 lifecycle config via `aws-sdk-s3`
-  (`crates/vdg/src/lifecycle_apply.rs`, behind the `apply` feature).
-- [x] **Compaction** — `Ingestor::compact` merges small files per tier, rewrites the
-  manifest under CAS, deletes old objects manifest-first (`crates/ingest/src/lib.rs`).
-- [x] **Query-aware cost estimator** — `core::estimate::estimate_scan` prunes by tier
-  and time window, returns exact retrieval cost + modeled scan/restore time;
-  `POST /v1/query/estimate` drives the cold-scan confirm gate (`estimate.rs`, `serve.rs`).
-- [x] **Concurrency-safe commits** — content-addressed data files + optimistic
-  compare-and-swap manifest commits with retry (`append_files`, `commit_manifest` in
-  `crates/ingest/src/lib.rs`; ADR-0002/0003). Verified by
-  `concurrent_ingests_preserve_all_rows`.
-- [x] **Split-role serve** — `serve --role {all,ingest,query}` so one writer + N
-  readers don't race (`serve.rs` `Role`).
-- [x] **Bearer-token auth (single shared token)** — optional `[auth]` gate on `/v1/*`
-  (`serve.rs` `require_bearer`).
-- [x] **Live tail (SSE)** — `GET /v1/tail` polls the newest manifest file each second
-  (`serve.rs` `h_tail`); `web/` consumes it via `EventSource`.
-- [x] **Helm chart + Dockerfile** — role split, seed Job, lifecycle Job, functional
-  Vector DaemonSet (`deploy/helm/verdigris/**`, `Dockerfile`).
-- [x] **Production web UI** — Vite + SolidJS + uPlot, wired live via `/config.json`,
-  Arrow round-trip decoded client-side (`web/src/lib/{api.ts,transport.ts}`).
-- [x] **Grafana datasource** — Infinity-based (`deploy/grafana/datasource.yaml`).
-- [x] **DST seams + a first hand-driven sim harness** — `SimObjectStore`
-  (`crates/storage/src/sim.rs`) with modeled latency, per-object storage class, a
-  Glacier-restore state machine, seeded fault injection and cost metering; `SimClock`;
-  and **4 passing DST scenario tests** (`crates/storage/tests/dst.rs`) including a
-  fabricated 4-trillion-row catalog priced with no bytes behind it. See M1.3 for
-  what's still missing.
-
-### Test count
-
-- **66 tests pass** on the default offline build — `cargo test --workspace`:
-  core 38, ingest 19, query 1, storage 4, `storage/tests/dst.rs` 4, vdg 0.
-- **+7** in `vdg` under `cargo test -p vdg --features serve` (the HTTP/auth/OTLP tests
-  plus the audit-persistence and alerts-CAS tests aren't compiled in the default build).
-- **+5** in `verdigris-query` under `cargo test -p verdigris-query --features datafusion`
-  (`crates/query/tests/engine.rs`): real Parquet written through the production ingest
-  path and queried in place — SQL filter/aggregate correctness, the bloom-filtered
-  `trace_id` equality lookup, engine-reads-only-registered-files (the M4.1 guarantee at
-  the execution layer), free-text pruning result parity, and the view-free Arrow IPC
-  wire vs the JSON path.
-- → **78 across the feature matrix.**
+The CI matrix runs offline, DataFusion, and serve checks, 256 DST seeds on PRs,
+and a separate disk-backed MinIO CAS lane. [Verification commands](AGENTS.md) ·
+[MinIO gate](https://github.com/explise/verdigris/pull/97)
 
 ---
 
@@ -147,10 +100,10 @@ row groups, and the index costs < 1% of data bytes.
 search — this is a skip index, not an inverted index.
 *Effort: L · Priority: P0.*
 
-**M1.3 — Finish the DST harness (madsim, DataFusion-in-sim, calibration).**
+**M1.3 — Finish the DST harness (madsim, DataFusion-in-sim, calibration). Partial.**
 *Problem:* the seams and a *hand-driven* sim exist (`SimObjectStore`, `SimClock`, 4
-scenario tests advancing the clock manually in `crates/storage/tests/dst.rs`). What
-`docs/dst-architecture.md` actually specifies is **not** yet wired: madsim scheduling
+scenario tests advancing the clock manually in `crates/storage/tests/dst.rs`). CI now sweeps seeds with injected faults. The remaining parts of
+`docs/dst-architecture.md` are madsim scheduling
 the whole control plane, deterministic single-partition **DataFusion under the
 `ScanExecutor` seam** (the engine comment in `crates/query/src/engine.rs` calls this a
 "later experiment"), and a **calibration harness** that fits `ModeledExecutor`
@@ -202,22 +155,16 @@ absent.
 *Effort: L · Priority: P1 (P0 if selling multi-tenant/SaaS-style; single-tenant
 on-prem can ship without it).*
 
-**M2.3 — Audit log / query history. ✅ DONE (2026-07-06) — recent history; durable persistence deferred.**
-Shipped: every query is recorded (`serve.rs` `h_query`) with **who** (`Identity` stashed in
-request extensions by `require_auth`; "anonymous" when auth off), **when**, **sql**, **scanned
-bytes**, **cost**, and the coldest tier touched, into a bounded in-memory ring (`QueryRecord`,
-cap 500). `/v1/cost` `expensiveQueries` is now populated from that history (top 5 by scanned
-bytes), and `GET /v1/audit/queries` (admin-only, enforced by `required_role`) returns the log
-newest-first. Verified live: real per-user records, populated expensiveQueries, readonly→403.
-*Durable persistence (2026-07-05):* every recorded query now writes through to
-`{table}/_audit/query-history.json` under optimistic CAS; the ring loads from it at boot
-and `GET /v1/audit/queries` reads the persisted doc (complete across replicas, survives
-restarts). *Still deferred:* export/retention beyond the 500-record cap.
-*Effort: M · Priority: P1.*
+**M2.3 — Audit log / query history. Shipped with follow-ups.**
+Recent records persist across replicas and restarts, populate `expensiveQueries`,
+and are available through the admin audit endpoint. Executed HTTP queries wait
+within a bounded 250 ms audit budget. Timeouts and write failures are counted and
+queries can still return a result. Export and retention beyond the bounded history
+remain open. [Recovery and saturation evidence](https://github.com/explise/verdigris/issues/72)
 
 ### M3 — Operations & durability
 
-**M3.1 — Real alerting engine. ✅ DONE (2026-07-05).**
+**M3.1 — SQL alerting and webhooks. Shipped with follow-ups.**
 Shipped: `crates/core/src/alert.rs` (pure rule model + firing/OK state machine, unit-tested),
 persisted as `alerts.json` in the object store; `vdg serve` runs a 15s scheduler evaluating
 each rule's SQL via the query engine, fires a webhook on OK↔Firing transitions, and exposes
@@ -228,7 +175,8 @@ Alerts pages (create form, delete, real state). Commits `4b0b132`, `d5aae36`.
 sites commit under optimistic CAS and evaluation webhooks fire only after the transition
 is committed (no double-notify on conflict). Still deferred: first-class time-window field
 (today the window is whatever `WHERE ts…` you put in the SQL); Slack/PagerDuty channels
-(thin wrappers on the webhook).
+(thin wrappers on the webhook). Restart-safe delivery, retry guarantees, and
+silences remain open under [#28](https://github.com/explise/verdigris/issues/28).
 
 **M3.2 — Self-observability (Prometheus `/metrics`). ✅ DONE (2026-07-06) — /metrics + real latency; OTel tracing deferred.**
 Shipped: a dependency-free `GET /metrics` in Prometheus text format (`serve.rs` `HttpMetrics` +
@@ -242,7 +190,7 @@ This replaces "no service metrics / modeled p99" with real, scrapeable observabi
 from the service's real request latency now in `/metrics`).
 *Effort: M · Priority: P1.*
 
-**M3.3 — Ingest durability & backpressure. ✅ DONE (2026-07-06) — bounded memory + backpressure; async-WAL fast-ack deferred.**
+**M3.3 — Ingest durability & backpressure. ✅ DONE (2026-07-06) — bounded memory + backpressure. The sustained-load gate remains open.**
 *Durability, on inspection, was already there:* `h_ingest` writes the Parquet files to the
 object store AND commits the manifest (`Ingestor::ingest` → `append_files`, optimistic CAS)
 **synchronously before returning 200** — so the object store *is* the write-ahead log; acked
@@ -257,12 +205,13 @@ The real gap was unbounded *memory*, now fixed:
 - New `[ingest]` config section (`crates/core/src/config.rs`).
 *Deferred:* an **async-WAL fast-ack** path (ack after a local fsync'd WAL, flush to Parquet in
 the background) — a *latency* optimization, not a durability fix, since acked data is already
-durable. Per-source (vs global) rate limiting is also a follow-up.
+durable. Per-source (vs global) rate limiting is also a follow-up. See
+[#21](https://github.com/explise/verdigris/issues/21) for sustained-load acceptance.
 *Effort: L · Priority: P0.*
 
 **M3.4 — Retention & orphan GC.**
-*Problem:* S3 lifecycle expiry is generated, but the app never garbage-collects
-orphaned data files. Compaction explicitly leaves failed-commit files as "harmless
+*Problem:* S3 lifecycle expiry is generated, and compaction reclaims retired inputs after a
+grace window. General orphan-file collection is open. Compaction explicitly leaves failed-commit files as "harmless
 orphans" and never sweeps them (`crates/ingest/src/lib.rs` `compact`); the SimStore
 similarly leaves stale class metadata for deleted keys.
 *Why it matters:* orphans accumulate as silent S3 cost — directly against the "make
@@ -276,19 +225,11 @@ cost legible / no surprise bills" principle.
 
 ### M4 — Query & UX polish
 
-**M4.1 — Tier-filtered scans (make the query honor the tier pills).**
-*Problem:* the UI sends `{ sql, tiers }` (`web/src/lib/api.ts` `queryLogs`) but the
-query handler's `QueryReq` deserializes **only `sql`** and registers *all* manifest
-files regardless of tier (`serve.rs` `h_query`). So the *estimate* is tier-aware
-(`h_estimate` reads `tiers`) but the *actual scan* ignores the pills — a user can be
-quoted a hot-only cost and then scan cold anyway.
-*Why it matters:* it breaks the cost-gate contract — the estimate and the executed
-query must scan the same files, or the headline "no surprise bills" guarantee is
-false.
-*Acceptance:*
-- `h_query` accepts `tiers` and restricts registered files to those tiers.
-- Estimate and executed query provably touch the same file set (a test asserts it).
-*Effort: S · Priority: P0 (correctness of the flagship feature).*
+**M4.1 — Tier-filtered scans and shared planning. Shipped.**
+Row queries, the separate activity endpoint, and estimates honor the selected
+tiers through the same file planner. The Logs explorer can render rows before
+requesting the activity histogram. [Shared plan](https://github.com/explise/verdigris/pull/66) ·
+[Rows-first query stack](https://github.com/explise/verdigris/pull/89)
 
 **M4.2 — Predicate/column-stats pruning beyond the time window. ✅ DONE (2026-07-05) — file-level service/level pruning; substring/attr pruning deferred.**
 Shipped: `DataFile` now records **per-file distinct `service` and `level` values**
@@ -317,9 +258,10 @@ file level by the M1.2 trigram stats (same `select_files` path). Still deferred:
 (conservative — never *under*-quotes a row-group-pruned scan).
 *Effort: M · Priority: P1.*
 
-**M4.3 — Saved queries & dashboard/alert persistence.**
-*Problem:* there's no server-side persistence for anything a user creates — no saved
-queries, no dashboards, no persisted alert rules (only the placeholder `/v1/alerts`).
+**M4.3 — Saved queries and user-defined dashboards. Open.**
+SQL alert rules already persist. User-created saved queries and dashboards still
+need server-side storage and sharing. Dashboard snapshot reuse optimizes the
+built-in aggregates.
 *Why it matters:* teams live in saved views and shared dashboards; without persistence
 the UI is a stateless viewer.
 *Acceptance:*
@@ -362,42 +304,36 @@ commits with no tags, no `CHANGELOG.md`, no release process
 - A documented release/versioning process.
 *Effort: S · Priority: P2.*
 
-**M5.3 — Public benchmarks + product docs.**
-*Problem:* no published ingest/query/cost benchmarks to back the "object-storage
-prices, no rehydration tax" claims; docs exist (`docs/`, `README.md`) but are
-architecture/status-oriented. (A parallel docs reorientation is already noted as in
-progress — align with it rather than duplicate.)
-*Why it matters:* the differentiators (data sovereignty, no rehydration tax) need
-numbers, and adopters need task-oriented docs (deploy on EKS+S3, wire Vector, run a
-cold query safely).
-*Acceptance:*
-- Reproducible benchmark harness + published results vs a named baseline.
-- Getting-started + operations docs covering the real deploy path.
-*Effort: M · Priority: P2.*
+**M5.3 — Public benchmarks and product docs. Published.**
+The [product site](https://explise.github.io/verdigris/) includes the architecture
+walkthrough, benchmark evidence, Quickstart, and operational guides.
+The [comparison report](bench/compare/logs/README.md) publishes matched 1M and
+20M runs against ClickHouse and VictoriaLogs. Regional S3 calibration and
+performance acceptance remain tracked separately.
 
 ---
 
 ## Recommended sequencing
 
-The original P0 wave — M4.1 (tier-filtered scans), M1.2 (equality search), M2.1
-(auth), M3.3 (backpressure) — has shipped. Of what remains:
+Keep the live performance criteria in the [integration epic #81](https://github.com/explise/verdigris/issues/81)
+and [execution scorecard #82](https://github.com/explise/verdigris/issues/82).
 
-1. **M5.1 — publish artifacts (M, P1).** "One `helm install`, done" isn't real until
-   the image and chart are pullable from a public registry, and it gates anyone else
-   trying the project at all.
+1. **Sustained ingest.** Correlate slow object-store writes with server request
+   timings, then run the reference-host gate at at least 200,000 durably committed
+   rows/s for 600 seconds, at most 1 s receipt-to-visible p95, exact restart
+   recovery, and stable backlog. The 40,000 rows/s two-minute run is a diagnostic.
+   [#21](https://github.com/explise/verdigris/issues/21)
+2. **Interactive search and trace latency.** Measure the single-pass recent-search
+   path and continue trace profiling with exact results and the audit contract
+   intact. Treat opt-in summaries as their own workload. [#84](https://github.com/explise/verdigris/issues/84) · [#86](https://github.com/explise/verdigris/issues/86)
+3. **Calibration and adoption.** Run budgeted regional S3 calibration, validate
+   Glacier restore separately, and publish installable versioned artifacts for a
+   reproducible onboarding path. [#11](https://github.com/explise/verdigris/issues/11) ·
+   [#50](https://github.com/explise/verdigris/issues/50) · [#4](https://github.com/explise/verdigris/issues/4)
 
-2. **M1.1 — real Iceberg (L, P1).** The optimistic-CAS JSON manifest is correct
-   (verified by `concurrent_ingests_preserve_all_rows`) but doesn't scale to millions
-   of files; partitioned metadata is what keeps pruning cheap at volume.
-
-3. **M1.3 — finish the DST harness (L, P1).** madsim scheduling, DataFusion behind
-   `ScanExecutor` in sim, and a calibration run to ground the modeled scan times the
-   estimator quotes.
-
-**M2.2 (tenant isolation) can trail** unless a multi-tenant/SaaS deployment is on the
-table — the current positioning is single-tenant data sovereignty. The deferred
-stretches (within-file inverted index from M1.2, OIDC from M2.1, durable audit
-from M2.3) slot in as their parent milestones' follow-ups.
+Range caching, an audit journal, deferred trigram publication, and distributed
+query execution remain gated by measured need or reproducible acceptance evidence.
+Catalog replacement and tenant isolation remain longer-term milestones.
 
 ---
 

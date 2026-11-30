@@ -1,13 +1,12 @@
 # Verdigris Frontend — Status & Roadmap
 
-Master status doc for the UI work. Last updated 2026-07-04.
+Frontend status as of 2026-11-30, based on merged `main`. See the
+[product roadmap](../ROADMAP.md) for backend and release gates.
 
-> **2026-07-04 update:** `web/` is now wired to the live backend end-to-end when served by
-> `vdg` (via `/config.json` → `useMocks:false`, flat on-prem paths). Live Tail streams from
-> the real `GET /v1/tail` SSE endpoint; Run-button re-execution works; every page guards the
-> fields the backend can omit; `apache-arrow` is code-split out of the initial bundle. The
-> real Arrow round-trip (item 3) and a Grafana *plugin* remain open — a Grafana **datasource**
-> (Infinity-based) now ships in `deploy/grafana/`. See the checked items below.
+The [public homepage and docs](https://explise.github.io/verdigris/) ship through
+GitHub Pages. The homepage includes the ingest, Parquet/S3, and query diagrams
+with reduced-motion support. The product UI runs through `vdg serve` for live
+use and supports demo data in standalone development.
 
 There are **two frontends** in this repo, on purpose:
 
@@ -16,8 +15,8 @@ There are **two frontends** in this repo, on purpose:
 | **What** | Original design prototype | Production rebuild |
 | **Stack** | Vanilla JS + CSS + inline SVG, no build | Vite + SolidJS + TS + uPlot, Arrow-ready |
 | **Runs** | Open `index.html` (or served by `vdg` at `:8080`) | `npm run dev` → `:5173`; `npm run build` → `dist/` |
-| **Data** | Wired to the **live backend** (`USE_MOCKS=false` in `api.js`) | **Mock mode** (`useMocks:true`); live swap is one flag |
-| **Purpose** | Fast iteration, visual + contract reference | The scale architecture we ship: virtualization, canvas charts, multi-tenant, on-prem |
+| **Data** | Wired to the **live backend** (`USE_MOCKS=false` in `api.js`) | Live when served by `vdg`; demo data in standalone development |
+| **Purpose** | Fast iteration, visual + contract reference | Virtualized results, canvas charts, single-tenant on-prem |
 
 The prototype is the reference; `web/` is where the real product goes. Both render the same 8 pages and share the same design language and data contract.
 
@@ -44,8 +43,10 @@ The prototype is the reference; `web/` is where the real product goes. Both rend
   - Charts — `charts/index.ts`: SVG (low-density) + uPlot canvas (time-series). Swap per chart here.
   - Design tokens — `:root` in `ui/app.css`.
 - **Scale primitives working:** virtualized log table (`@tanstack/solid-virtual`, ~30 of N rows in DOM), uPlot canvas charts on Dashboards/Pipelines.
-- **Multi-tenant routing:** `/:org/:env/:page`; org+env switcher in the sidebar. On-prem single-org works (config-driven).
-- **Arrow path scaffolded:** `lib/arrow.ts` + content-negotiation in `transport.ts` (asks for Arrow, decodes to rows, falls back to JSON).
+- **Routing:** `/:org/:env/:page` in the browser. The shipped backend serves a single table and flat on-prem paths. Server-enforced tenant isolation remains open.
+- **Arrow IPC:** `lib/arrow.ts` and `transport.ts` negotiate Arrow, lazily decode it to rows, and accept JSON responses.
+- **Rows-first query results:** the Logs explorer requests results with `histogram: false`, loads activity separately, and uses the selected tiers in both. [Integration evidence](https://github.com/explise/verdigris/pull/89)
+- **Query history and alerts:** the Cost page reads `expensiveQueries` from persisted history. SQL alert rules and their latest state are available in the UI.
 - Contract is typed in `lib/types.ts` — the authoritative shape spec.
 
 ### Cross-cutting
@@ -64,7 +65,7 @@ The prototype is the reference; `web/` is where the real product goes. Both rend
 4. ~~**`web/` interactivity parity with the prototype.**~~ **DONE.** Run button (and Enter) re-executes the query via a `submitted` signal; the cold gate's "Restore & run" also executes.
 5. **uPlot over Arrow columns** — feed `x[]`/`y[]` straight from Arrow columns instead of materialized arrays (the real scale win).
 7. **DuckDB-Wasm (phase 2)** — `duckdbWasm` feature flag exists; wire client-side re-aggregation/zoom over Arrow result sets (Grafana-beating interaction, on-brand with the engine).
-8. **Code-split `apache-arrow`** — it dominates the 100 KB gzip bundle; lazy-load it on the Logs route.
+8. ~~**Code-split `apache-arrow`.**~~ **DONE.** The query transport loads the decoder on demand when it receives Arrow IPC.
 
 ### Frontend — `frontend/` prototype
 9. **Offline fallback.** With `USE_MOCKS=false`, opening `index.html` standalone shows fetch errors on every page but Live tail. *Partial:* setting `window.VDG_FORCE_MOCKS = true` before `api.js` loads now forces mock mode without editing files (manual opt-in). An *automatic* "fall back to mocks if no backend responds" path remains an open decision (see below).
@@ -72,22 +73,28 @@ The prototype is the reference; `web/` is where the real product goes. Both rend
 
 ### Cross-cutting / product
 11. ~~**Pricing rates swapped in client `TIER_ECON`**~~ — **FIXED.** `warm:0.03` (Glacier Instant per-GET), `cold:0.01` (Glacier Flexible standard) per `CLAUDE.md`, in both `frontend/api.js` and `web/src/lib/types.ts`.
-12. **Logo is a placeholder glyph** — needs a real verdigris/patina mark.
+12. **Brand consistency.** The homepage and docs have a Verdigris mark. Check any remaining branding differences in the app shells.
 13. **Real-engine footer copy** — UI now reads `stats.engine`; confirm product wants "datafusion" surfaced to users vs a friendlier label.
 
 ### Depends on backend (tracked as GitHub issues)
 14. ~~**`/v1/tail` streaming (SSE/WebSocket)**~~ **DONE (2026-07-04).** Backend serves `GET /v1/tail` as SSE; `web/` Live Tail consumes it via `EventSource` (falls back to the mock ticker in mock mode). Note: `EventSource` can't send an `Authorization` header — front a token via query param / ingress auth when `[auth]` is on.
-15. **`scanGB` time-range pruning** in the cost estimator (backend note: still tier-total, doesn't prune by the query's time window).
-16. **`expensiveQueries`** populated once query-history tracking exists; **`p99`** is modeled until logs carry a latency field.
+15. ~~**`scanGB` time-range pruning.**~~ **DONE.** The Logs explorer sends the draft SQL or log-search expression and selected tiers to `/v1/query/estimate`. The backend shares file selection between estimate and execution.
+16. **Dashboard p99 remains modeled.** The service request-latency histogram is available at `/metrics`. The dashboard needs a measured latency source. [#27](https://github.com/explise/verdigris/issues/27)
 17. **`attrs` as an object** instead of `attrs_json` string (currently parsed client-side).
 
 ---
+
+### Backend follow-ups
+
+- Live tail ships over SSE. The broader delivery and resume guarantees remain open under [#62](https://github.com/explise/verdigris/issues/62).
+- Built-in dashboards are live. Exact aggregate reuse is opt-in under `query.dashboard_snapshot_cache`. Saved queries, user-defined dashboards, and measured dashboard latency remain open. [#91](https://github.com/explise/verdigris/pull/91)
+- Historical daily spend, typed attributes, and alert delivery guarantees remain open. [#33](https://github.com/explise/verdigris/issues/33) · [#22](https://github.com/explise/verdigris/issues/22) · [#28](https://github.com/explise/verdigris/issues/28)
 
 ## Decisions & known issues
 - **Two-frontend strategy is intentional**, not duplication: prototype = reference/disposable, `web/` = production. Don't delete the prototype.
 - **Engine is DataFusion** (ADR-001), even though early product copy said DuckDB. UIs read `stats.engine`.
 - **Severity never prices anything** — routing is placement only (core product principle, reflected in Settings copy). Keep it.
-- **Open question:** should the prototype keep a mock fallback for offline demos, or stay strictly pointed at the live backend? (#9)
+- **Open question:** should the prototype keep a mock fallback for offline demos, or stay strictly pointed at the live backend?
 
 ## Where things live
 - Product spec & principles → `CLAUDE.md`
