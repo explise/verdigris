@@ -1,0 +1,59 @@
+name: Validate Verdigris admission defaults on MinIO
+on:
+  push:
+    branches: [codex/admission-tuning-84a2831]
+    paths: [.github/workflows/perf-admission-tuning.yml]
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [control-first, candidate-first]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      VDG_IMAGE: verdigris-admission:local
+      DASHBOARD_SNAPSHOT_CACHE: 'false'
+      RETIRED_GRACE_SECS: '3600'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 84a28315d5bb459b2b997869d774eb4492764ed3
+          persist-credentials: false
+      - name: Build shipped binary
+        run: docker build -f bench/Dockerfile.vdg -t "$VDG_IMAGE" .
+      - name: Compare the two admission settings
+        env:
+          ORDER: ${{ matrix.order }}
+          ROOT: ${{ runner.temp }}/admission-tuning
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('bench/results/issue29/vdg.toml')
+          text = path.read_text()
+          for old, new in [('cheap_scan_mib = 100','cheap_scan_mib = 8'),('memory_pool_mib = 1024','memory_pool_mib = 512')]:
+              assert text.count(old) == 1
+              text = text.replace(old, new)
+          path.write_text(text)
+          PY
+          arms=(control candidate)
+          if [[ "$ORDER" == candidate-first ]]; then arms=(candidate control); fi
+          for arm in "${arms[@]}"; do
+            export OUT="$ROOT/$arm"
+            export CHEAP_PERMITS=1 SCHEDULED_ALERT_WAIT_MS=50
+            if [[ "$arm" == candidate ]]; then export CHEAP_PERMITS=2 SCHEDULED_ALERT_WAIT_MS=1000; fi
+            bash bench/admission/run-fixed.sh
+            rc=0
+            python3 -B bench/admission/check-fixed.py "$OUT" --expect-backing disk > "$OUT/decision.json" || rc=$?
+            if [[ "$rc" == 2 ]]; then exit 2; fi
+          done
+          jq -e '.decision == "pass" and all(.trials[]; .heavy_progress and .classes.dashboard.ok > 0 and .background_alerts["verdigris_alert_evaluations_total{outcome=\"completed\"}"] > 0 and all(.classes[]; .other == 0))' "$ROOT/candidate/decision.json"
+          jq -e '.admission.maxConcurrent == 4 and (.audit | .failedTotal == 0 and .timedOutTotal == 0 and .saturatedTotal == 0)' "$ROOT/candidate/metrics-after.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: admission-${{ matrix.order }}
+          path: ${{ runner.temp }}/admission-tuning
+          retention-days: 7
