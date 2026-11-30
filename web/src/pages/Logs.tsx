@@ -6,7 +6,7 @@ import { createResource, createSignal, createMemo, For, Show, createEffect, onMo
 import { createVirtualizer } from "@tanstack/solid-virtual";
 import { useApi } from "@/store";
 import type { Api } from "@/lib/api";
-import type { LogRow, TierId } from "@/lib/types";
+import type { LogRow, TierId, ScanApproval, EstimateResult } from "@/lib/types";
 import { fmtBytes, usd } from "@/lib/format";
 
 // backend sends ISO timestamps; show just the time-of-day
@@ -25,13 +25,15 @@ function WorkspaceLogs(props: { api: Api }) {
   const [sql, setSql] = createSignal("service:auth status>=500 | last 1h");
   const [tiers, setTiers] = createSignal<TierId[]>(["hot", "warm"]);
   const [gate, setGate] = createSignal(true);
-  const [confirm, setConfirm] = createSignal(false);
+  type QueryInput = { sql: string; tiers: TierId[]; approval?: ScanApproval };
+  const [confirm, setConfirm] = createSignal<{ input: QueryInput; estimate: EstimateResult }>();
+  const [quoteError, setQuoteError] = createSignal("");
   const [lang, setLang] = createSignal<"SQL" | "DSL">("SQL");
 
   // `submitted` is the query that has actually been RUN — the resource keys on it,
   // so editing the box doesn't refetch until Run/Enter. A fresh object each time
   // means Run always re-executes, even with unchanged text.
-  const [submitted, setSubmitted] = createSignal({ sql: sql(), tiers: tiers() });
+  const [submitted, setSubmitted] = createSignal<QueryInput>({ sql: sql(), tiers: tiers() });
   const [query] = createResource(submitted, (q) => props.api.queryLogs(q));
   // A new workspace starts its own resources and cold approval. Inside one
   // workspace, the submitted query keys both independent responses.
@@ -52,11 +54,22 @@ function WorkspaceLogs(props: { api: Api }) {
     setTiers((cur) => (cur.includes(id) ? (cur.length > 1 ? cur.filter((x) => x !== id) : cur) : [...cur, id]));
 
   // Cold scans go through the confirm gate first; everything else runs immediately.
-  const run = () => { if (gate() && tiers().includes("cold")) { setConfirm(true); return; } execute(); };
+  let runSequence = 0;
+  const run = async () => {
+    const seq = ++runSequence;
+    setQuoteError("");
+    const input = { sql: sql(), tiers: [...tiers()] };
+    if (!gate() || !input.tiers.includes("cold")) { execute(); return; }
+    try {
+      const estimate = await props.api.estimate(input.tiers, input.sql);
+      if (seq === runSequence) setConfirm({ input: { ...input, approval: estimate.approval }, estimate });
+    } catch { if (seq === runSequence) setQuoteError("Could not retrieve the scan estimate. Run the query again to retry."); }
+  };
 
   // virtualized rows
   let scrollEl!: HTMLDivElement;
-  const rows = createMemo<LogRow[]>(() => query()?.rows ?? []);
+  const result = () => query.error ? undefined : query();
+  const rows = createMemo<LogRow[]>(() => result()?.rows ?? []);
   const virt = createVirtualizer({
     get count() { return rows().length; },
     getScrollElement: () => scrollEl,
@@ -126,6 +139,7 @@ function WorkspaceLogs(props: { api: Api }) {
         </div>
       </div>
 
+      <Show when={quoteError() || query.error}><p role="alert">{quoteError() || String(query.error?.message ?? query.error)}</p></Show>
       <div class="vlog-head"><div>Timestamp</div><div>Level</div><div>Service</div><div>Message</div></div>
       <div class="vlog" ref={scrollEl}>
         <div style={{ height: `${virt.getTotalSize()}px`, position: "relative" }}>
@@ -143,34 +157,34 @@ function WorkspaceLogs(props: { api: Api }) {
       </div>
 
       <div class="logs-foot">
-        <span class="count"><b>{query()?.stats.events.toLocaleString() ?? "…"}</b> rows</span>
+        <span class="count"><b>{result()?.stats.events.toLocaleString() ?? "…"}</b> rows</span>
         <span class="sep">·</span><span>queried in place · no rehydration</span>
         <span class="sep">·</span>
-        <span>scanned {query()?.stats.files ?? "…"} files in <b class="mono" style={{ color: "var(--ink)" }}>{query()?.stats.elapsedMs ?? "…"}ms</b></span>
+        <span>scanned {result()?.stats.files ?? "…"} files in <b class="mono" style={{ color: "var(--ink)" }}>{result()?.stats.elapsedMs ?? "…"}ms</b></span>
         <span class="right">
-          <span class="wire-badge">wire: {query()?.stats.wire ?? "…"}</span>
-          <span class="glyph" style={{ color: "var(--copper)" }}>▦</span> parquet on s3 · {query()?.stats.engine ?? "datafusion"}
+          <span class="wire-badge">wire: {result()?.stats.wire ?? "…"}</span>
+          <span class="glyph" style={{ color: "var(--copper)" }}>▦</span> parquet on s3 · {result()?.stats.engine ?? "datafusion"}
         </span>
       </div>
 
-      <Show when={confirm()}>
-        <div class="scrim open" onClick={(e) => e.target === e.currentTarget && setConfirm(false)}>
+      <Show when={confirm()} keyed>{(quote) => (
+        <div class="scrim open" onClick={(e) => e.target === e.currentTarget && setConfirm(undefined)}>
           <div class="modal">
             <h3><span class="warnico">⚠</span> This query scans cold storage</h3>
-            <p>The <b>cold</b> tier restores from Glacier Flexible before it can be scanned. Cold logs are always queryable — but retrieval is billed by scanned-GB and isn't instant.</p>
+            <p>This estimate uses the configured tier prices. The object store determines the actual storage class and restore status.</p>
             <div class="modal-grid">
-              <div class="mg"><div class="mk">Scans</div><div class="mv figure danger">~{fmtBytes(est()?.scanGB ?? 0)}</div></div>
-              <div class="mg"><div class="mk">Retrieval cost</div><div class="mv figure danger">~{usd(est()?.costUsd ?? 0)}</div></div>
-              <div class="mg"><div class="mk">Restore wait</div><div class="mv figure">3–5 h</div></div>
+              <div class="mg"><div class="mk">Scans</div><div class="mv figure danger">~{fmtBytes(quote.estimate.scanGB)}</div></div>
+              <div class="mg"><div class="mk">Retrieval cost</div><div class="mv figure danger">~{usd(quote.estimate.costUsd)}</div></div>
+              <div class="mg"><div class="mk">Restore wait</div><div class="mv figure">{quote.estimate.restoreMs ? (quote.estimate.restoreMs / 3_600_000).toFixed(1) + " h (modeled)" : "—"}</div></div>
               <div class="mg"><div class="mk">Mode</div><div class="mv figure">Standard</div></div>
             </div>
             <div class="modal-actions">
-              <button class="btn" onClick={() => setConfirm(false)}>Cancel</button>
-              <button class="btn primary" style={{ background: "linear-gradient(160deg,var(--warn),#b8801f)" }} onClick={() => { setConfirm(false); execute(); }}>Restore &amp; run</button>
+              <button class="btn" onClick={() => setConfirm(undefined)}>Cancel</button>
+              <button class="btn primary" style={{ background: "linear-gradient(160deg,var(--warn),#b8801f)" }} onClick={() => { setConfirm(undefined); setSubmitted(quote.input); }}>Approve &amp; run</button>
             </div>
           </div>
         </div>
-      </Show>
+      )}</Show>
     </>
   );
 }

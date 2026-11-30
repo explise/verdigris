@@ -98,7 +98,7 @@
 
     async queryLogs(q) {
       if (!USE_MOCKS) {
-        const res = await fetch(`${BASE}/v1/query`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sql: q.sql }) });
+        const res = await fetch(`${BASE}/v1/query`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sql: q.sql, tiers: q.tiers, approval: q.approval }) });
         if (!res.ok) { let m; try { m = (await res.json()).error; } catch {} throw new Error(m || `HTTP ${res.status}`); }
         const data = await res.json();
         // Adapt backend rows to the UI contract: attrs as a parsed object.
@@ -119,7 +119,11 @@
     },
 
     async estimate(tiers, sql) {
-      if (!USE_MOCKS) return fetch(`${BASE}/v1/query/estimate`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ tiers, sql }) }).then((r) => r.json());
+      if (!USE_MOCKS) {
+        const r = await fetch(`${BASE}/v1/query/estimate`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ tiers, sql }) });
+        if (!r.ok) throw new Error(`Estimate failed (HTTP ${r.status})`);
+        return r.json();
+      }
       let gb = 0, cost = 0;
       tiers.forEach((t) => { gb += TIER_SCAN_GB[t]; cost += TIER_SCAN_GB[t] * TIER_ECON[t].perGB; });
       return { scanGB: gb, costUsd: cost, coldRestore: tiers.includes("cold") };

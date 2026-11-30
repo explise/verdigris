@@ -43,6 +43,30 @@ pub struct ScanPlan<'a> {
 }
 
 impl ScanPlan<'_> {
+    /// Identity of the quoted query and its selected physical scope. Length
+    /// prefixes keep adjacent variable-width fields unambiguous.
+    pub fn approval_token(&self, table: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        let field = |hash: &mut Sha256, text: &str| {
+            hash.update((text.len() as u64).to_be_bytes());
+            hash.update(text.as_bytes());
+        };
+        field(&mut h, "vdg-scan-quote-v1");
+        field(&mut h, table);
+        field(&mut h, &self.sql);
+        h.update([self
+            .tiers
+            .iter()
+            .fold(0u8, |mask, t| mask | (1 << t.index()))]);
+        for f in &self.files {
+            field(&mut h, &f.path);
+            h.update(f.bytes.to_be_bytes());
+            h.update([f.tier.index() as u8]);
+        }
+        format!("{:x}", h.finalize())
+    }
+
     /// Metadata execution reads no object beyond the manifest that formed this
     /// plan. Its admission and quote still reserve the full raw file scope.
     pub fn minute_summary(&self) -> Option<(Vec<crate::minute::MinuteCount>, u64)> {

@@ -9,7 +9,7 @@ function TierCard(props: { t: Tier }) {
     <div class={`tier-card ${props.t.id}`}>
       <div class="topline" />
       <div class="tname"><span class={`badge ${props.t.id}`}><span class="dot" style={{ background: "currentColor" }} />{props.t.name}</span></div>
-      <div class="tclass">{props.t.class}</div>
+      <div class="tclass">{props.t.class}{props.t.classSource === "tier_default" ? " (modeled)" : ""}</div>
       <div class="tbig">{fmtBytes(props.t.bytesGB)}</div>
       <div class="muted" style={{ "font-size": "11.5px", "margin-bottom": "8px" }}>{props.t.age || "—"}</div>
       <div class="trow"><span>Objects</span><span>{props.t.objects}</span></div>

@@ -2370,8 +2370,52 @@ async fn flip_404_to_200(mut res: Response) -> Response {
 
 // ───────────────────────── real endpoints ─────────────────────────
 
+#[derive(serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScanApproval {
+    as_of_ms: u64,
+    token: String,
+}
+
+fn quote_tiers(names: &[String]) -> Result<Vec<Tier>, AppError> {
+    names
+        .iter()
+        .map(|name| {
+            parse_tier(name).ok_or_else(|| AppError::bad_request(format!("unknown tier {name}")))
+        })
+        .collect()
+}
+
+fn approved_plan<'a>(
+    st: &AppState,
+    m: &'a Manifest,
+    input: &str,
+    tiers: &[String],
+    approval: Option<&ScanApproval>,
+) -> Result<verdigris_core::scan::ScanPlan<'a>, AppError> {
+    let now = approval.map_or_else(|| st.clock.now_millis(), |a| a.as_of_ms);
+    let now = i64::try_from(now).map_err(|_| AppError::bad_request("invalid quote timestamp"))?;
+    let plan = verdigris_core::scan::plan_scan(
+        m,
+        input,
+        st.table.as_str(),
+        &quote_tiers(tiers)?,
+        now,
+        verdigris_core::scan::DEFAULT_QUERY_LIMIT,
+    )
+    .map_err(AppError::bad_request)?;
+    if approval.is_some_and(|a| a.token != plan.approval_token(&st.table)) {
+        return Err(AppError::with_status(
+            StatusCode::CONFLICT,
+            "Scan scope changed. Refresh the estimate and approve the new quote.",
+        ));
+    }
+    Ok(plan)
+}
+
 #[derive(Deserialize)]
 struct QueryReq {
+    approval: Option<ScanApproval>,
     sql: String,
     /// Tiers the scan is scoped to (`hot`/`warm`/`cold`). Empty/omitted = all
     /// tiers. The executed scan registers exactly the files in these tiers — the
@@ -2432,16 +2476,7 @@ async fn h_query(
     // compiles the DSL (or passes SQL through), normalizes the tier selection
     // (empty = all tiers), and selects the files tier + time window + prunable
     // predicates admit. The quote prices this file set; execution registers it.
-    let tiers: Vec<Tier> = req.tiers.iter().filter_map(|t| parse_tier(t)).collect();
-    let plan = verdigris_core::scan::plan_scan(
-        &m,
-        &req.sql,
-        st.table.as_str(),
-        &tiers,
-        st.clock.now_millis() as i64,
-        verdigris_core::scan::DEFAULT_QUERY_LIMIT,
-    )
-    .map_err(AppError::bad_request)?;
+    let plan = approved_plan(&st, &m, &req.sql, &req.tiers, req.approval.as_ref())?;
     if let Some(profile) = &mut profile {
         profile.mark("scan_plan");
     }
@@ -2661,6 +2696,7 @@ fn profile_response(
 /// `/v1/query` and `/v1/query/estimate`.
 #[derive(Deserialize)]
 struct ActivityReq {
+    approval: Option<ScanApproval>,
     sql: String,
     #[serde(default)]
     tiers: Vec<String>,
@@ -2670,16 +2706,7 @@ async fn h_activity(State(st): State<AppState>, Json(req): Json<ActivityReq>) ->
     let t0 = st.clock.monotonic_micros();
     let preds = verdigris_core::search::stat_predicates(&req.sql);
     let (s, m) = manifest_for(&st, &preds).await?;
-    let tiers: Vec<Tier> = req.tiers.iter().filter_map(|t| parse_tier(t)).collect();
-    let plan = verdigris_core::scan::plan_scan(
-        &m,
-        &req.sql,
-        st.table.as_str(),
-        &tiers,
-        st.clock.now_millis() as i64,
-        verdigris_core::scan::DEFAULT_QUERY_LIMIT,
-    )
-    .map_err(AppError::bad_request)?;
+    let plan = approved_plan(&st, &m, &req.sql, &req.tiers, req.approval.as_ref())?;
 
     let files: Vec<IndexedFile> = plan
         .files
@@ -2956,7 +2983,8 @@ async fn h_estimate(State(st): State<AppState>, Json(req): Json<EstimateReq>) ->
     let input = req.sql.as_deref().unwrap_or("");
     let preds = verdigris_core::search::stat_predicates(input);
     let (_s, m) = manifest_for(&st, &preds).await?;
-    let tiers: Vec<Tier> = req.tiers.iter().filter_map(|t| parse_tier(t)).collect();
+    let tiers = quote_tiers(&req.tiers)?;
+    let as_of_ms = st.clock.now_millis();
 
     // The exact plan `/v1/query` will execute: same compiled SQL, same
     // normalized tiers (empty = all), same window + predicates, same file set.
@@ -2965,7 +2993,7 @@ async fn h_estimate(State(st): State<AppState>, Json(req): Json<EstimateReq>) ->
         input,
         st.table.as_str(),
         &tiers,
-        st.clock.now_millis() as i64,
+        as_of_ms as i64,
         verdigris_core::scan::DEFAULT_QUERY_LIMIT,
     )
     .map_err(AppError::bad_request)?;
@@ -2983,6 +3011,8 @@ async fn h_estimate(State(st): State<AppState>, Json(req): Json<EstimateReq>) ->
         .collect();
 
     Ok(Json(json!({
+        "approval": ScanApproval { as_of_ms, token: plan.approval_token(&st.table) },
+        "classSource": "tier_default",
         "scanGB": est.scan_gib,
         "scanBytes": est.scan_bytes,
         "costUsd": est.cost_usd,
@@ -3020,6 +3050,7 @@ async fn h_storage(State(st): State<AppState>) -> ApiResult {
             "id": format!("{tier:?}").to_lowercase(),
             "name": name,
             "class": class,
+            "classSource": "tier_default",
             "bytesGB": gib,
             "objects": objects,
             "perMonth": per_month,
@@ -4130,6 +4161,7 @@ mod tests {
                 );
             }
             let req = QueryReq {
+                approval: None,
                 sql: "SELECT * FROM t".into(),
                 tiers: vec![],
                 histogram: true,
@@ -4138,6 +4170,72 @@ mod tests {
         }
         assert_eq!(counter.json.load(Ordering::Relaxed), 3);
         assert_eq!(counter.arrow.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_quote_rejects_both_reads_before_execution() {
+        let store: Store = Arc::new(object_store::memory::InMemory::new());
+        let (tx, _) = tokio::sync::mpsc::channel(1);
+        let mut st = audit_test_state(store.clone(), tx);
+        let clock = Arc::new(verdigris_core::clock::SimClock::new(1000));
+        st.clock = clock.clone();
+        let sql = "SELECT count(*) AS n FROM t";
+        let quote = h_estimate(
+            State(st.clone()),
+            Json(EstimateReq {
+                sql: Some(sql.into()),
+                tiers: vec![],
+            }),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{}", e.message))
+        .0;
+        let approval =
+            || serde_json::from_value::<ScanApproval>(quote["approval"].clone()).unwrap();
+        clock.advance(1000);
+        let empty = Manifest::new(st.table.as_str());
+        assert!(approved_plan(&st, &empty, sql, &[], Some(&approval())).is_ok());
+        let ing = verdigris_ingest::Ingestor::new(store.clone(), st.table.as_str());
+        let files = ing
+            .ingest(
+                verdigris_ingest::generate::generate(10, 1, 0),
+                &st.cfg.routing,
+                st.cfg.ingest.batch_policy(),
+            )
+            .await
+            .unwrap();
+        // A physical scan would now fail. Both handlers must reject using metadata.
+        for file in files {
+            store.delete(&ObjPath::from(file.path)).await.unwrap();
+        }
+        let q = QueryReq {
+            sql: sql.into(),
+            tiers: vec![],
+            histogram: false,
+            approval: Some(approval()),
+        };
+        assert_eq!(
+            h_query(State(st.clone()), HeaderMap::new(), None, Json(q))
+                .await
+                .err()
+                .unwrap()
+                .status,
+            StatusCode::CONFLICT
+        );
+        let activity = ActivityReq {
+            sql: sql.into(),
+            tiers: vec![],
+            approval: Some(approval()),
+        };
+        assert_eq!(
+            h_activity(State(st), Json(activity))
+                .await
+                .err()
+                .unwrap()
+                .status,
+            StatusCode::CONFLICT
+        );
+        assert!(quote_tiers(&["typo".into()]).is_err());
     }
 
     fn audit_rec(i: i64) -> QueryRecord {

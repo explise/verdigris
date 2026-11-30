@@ -133,7 +133,13 @@ It builds the same scan plan and selects the same files as the row query, so the
 chart and the estimate stay aligned.
 
 ### `POST /v1/query/estimate`  *(read role)*
-Pre-query scan-size + dollar estimate — powers the cold-scan confirm gate.
+The estimate returns scan bytes, modeled retrieval dollars, and an `approval`
+object. Pass that object alongside the same `sql` and `tiers` to the row or
+activity endpoint to execute the quoted scope. Relative windows use the quoted
+timestamp. A change to selected paths, sizes, tiers or SQL returns HTTP 409
+before a Parquet scan. Request a fresh estimate before approving again.
+`classSource: "tier_default"` identifies prices derived from routing assumptions;
+physical object class and archive restore state require provider evidence.
 
 Request: `{ "tiers": ["hot","warm","cold"], "sql": "… | last 1h" }` (`sql` optional; when
 present, prunes by the query's time window). Empty/omitted `tiers` means **all tiers** —

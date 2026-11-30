@@ -119,6 +119,11 @@ class Handler(SimpleHTTPRequestHandler):
         parts = self.path.split("/")
         workspace = parts[5] if len(parts) > 6 and parts[:5] == ["", "v1", "org", "acme", "env"] else None
 
+        approval = {"token": str((workspace, sql, tiers)), "asOfMs": 123}
+        if (sql == "COLD_QUERY" and "cold" in tiers and
+                not self.path.endswith("/estimate") and body.get("approval") != approval):
+            return self._json(409, {"error": "missing or stale approval"})
+
         if self.path.endswith("/query/activity"):
             record("activity", sql, workspace, tiers)
             with LOCK:
@@ -144,7 +149,7 @@ class Handler(SimpleHTTPRequestHandler):
             )
         if self.path.endswith("/query/estimate"):
             return self._json(
-                200, {"scanGB": 0.5, "costUsd": 0.2, "coldRestore": True}
+                200, {"scanGB": 0.5, "costUsd": 0.2, "coldRestore": True, "approval": approval}
             )
         if self.path.endswith("/query"):
             record("rows", sql, workspace, tiers)
@@ -286,7 +291,7 @@ def test_cold_gate(browser, port):
         assert request_count("rows", "COLD_QUERY") == 0
         assert request_count("activity", "COLD_QUERY") == 0
 
-        page.get_by_role("button", name="Restore & run").click()
+        page.get_by_role("button", name="Approve & run").click()
         wait_rows(page, "COLD_QUERY")
         page.wait_for_function(
             "() => document.querySelector('.histo')?.innerText.includes('5 events in chart range')",
@@ -308,7 +313,7 @@ def test_workspace_switch(browser, port):
         page.locator("[data-tier=cold]").click()
         page.fill(".query-input input", "COLD_QUERY")
         page.locator(".querybar button.primary").click()
-        page.get_by_role("button", name="Restore & run").click()
+        page.get_by_role("button", name="Approve & run").click()
         wait_rows(page, "prod COLD_QUERY")
         wait_for(
             lambda: request_count("activity", "COLD_QUERY", workspace="prod", tier="cold") == 1,
