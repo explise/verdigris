@@ -3547,7 +3547,10 @@ async fn h_alert_notifications(
     for _ in 0..ALERTS_CAS_RETRIES {
         let (mut doc, base) = load_alerts_versioned(&s, st.table.as_str()).await?;
         let Some(a) = doc.alerts.iter_mut().find(|a| a.rule.id == id) else {
-            return Err(AppError::with_status(StatusCode::NOT_FOUND, "unknown alert"));
+            return Err(AppError::with_status(
+                StatusCode::NOT_FOUND,
+                "unknown alert",
+            ));
         };
         if let Some(until) = patch.silence_until_ms {
             a.notifications.silence_until_ms = until;
@@ -4130,6 +4133,23 @@ mod tests {
             assert_eq!(keys.lock().await.len(), attempts as usize);
             clock.advance(event.retry_at_ms - clock.now_millis());
         }
+        // The receiver gets a 2xx, but the worker crashes before saving its
+        // acknowledgement. A fresh worker reads the same key from storage.
+        let outstanding = load_alerts(&s, "logs")
+            .await
+            .unwrap()
+            .pending_deliveries
+            .remove(0);
+        let first_key = keys.lock().await[0].clone();
+        assert!(client
+            .post(&outstanding.url)
+            .header("Idempotency-Key", first_key)
+            .json(&outstanding.payload)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success());
         deliver_webhooks(&s, "logs", &clock, &client).await.unwrap();
         assert!(load_alerts(&s, "logs")
             .await
@@ -4137,7 +4157,7 @@ mod tests {
             .pending_deliveries
             .is_empty());
         let keys = keys.lock().await;
-        assert_eq!(keys.len(), 4);
+        assert_eq!(keys.len(), 5);
         assert!(keys.iter().all(|key| key == &keys[0]));
         server.abort();
     }
