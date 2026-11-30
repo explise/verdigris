@@ -25,7 +25,7 @@ fn prefix(table: &str, partition: u64) -> ObjPath {
 /// Immutable daily records use the same Create precondition on MinIO and local filesystems.
 async fn sample(s: &Store, table: &str, clock: &dyn Clock) -> anyhow::Result<()> {
     let day = clock.now_millis() / DAY_MS;
-    let path = prefix(table, day / 32).child(day.to_string());
+    let path = prefix(table, day / 32).join(day.to_string());
     let m = verdigris_ingest::Ingestor::new(s.clone(), table)
         .load_manifest()
         .await?;
