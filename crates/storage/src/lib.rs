@@ -65,6 +65,26 @@ pub fn build(cfg: &StorageConfig) -> anyhow::Result<Store> {
             if let Some(s) = secret_access_key {
                 b = b.with_secret_access_key(s);
             }
+            // Benchmark branch only: hold the container CPU budget fixed and move
+            // reqwest traffic to a dedicated executor thread on the fixture.
+            if endpoint.as_deref() == Some("http://minio:9000")
+                && std::env::var("VDG_BENCH_ISOLATE_S3_IO").as_deref() == Ok("1")
+            {
+                static IO_RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> =
+                    std::sync::OnceLock::new();
+                let runtime = IO_RUNTIME.get_or_init(|| {
+                    tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(1)
+                        .thread_name("vdg-bench-s3-io")
+                        .enable_all()
+                        .build()
+                        .expect("build benchmark I/O runtime")
+                });
+                b = b.with_http_connector(object_store::client::SpawnedReqwestConnector::new(
+                    runtime.handle().clone(),
+                ));
+                tracing::warn!("benchmark fixture uses dedicated S3 I/O runtime");
+            }
             let s3 = b.build().context("building S3 client")?;
             Ok(Arc::new(s3))
         }

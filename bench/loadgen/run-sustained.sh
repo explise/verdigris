@@ -141,7 +141,7 @@ fi
 chmod 644 "$out/config.toml"
 start_vdg() {
   vdg=$(docker run -d --pull never --network "$net" --cpus="$vdg_cpus" --memory=4g -p 127.0.0.1::8080 \
-    -e VERDIGRIS_CONFIG=/app/config/bench.toml -e TOKIO_WORKER_THREADS="$vdg_cpus" -e RUST_LOG=warn,object_store::client::retry=info \
+    -e VERDIGRIS_CONFIG=/app/config/bench.toml -e TOKIO_WORKER_THREADS="$vdg_cpus" -e VDG_BENCH_ISOLATE_S3_IO="${VDG_BENCH_ISOLATE_S3_IO:-0}" -e RUST_LOG=warn,object_store::client::retry=info \
     --mount "type=bind,src=$out/config.toml,dst=/app/config/bench.toml,readonly" \
     "$VDG_IMAGE" serve --port 8080 --table logs --role all)
 }
