@@ -68,9 +68,14 @@ export interface NamedValue { name: string; gb: number; }
 export interface Metrics {
   ingestRate: number[];
   errorRate: number[];
-  p99: number[];
+  p99: number[] | null;
+  p99Source: "unavailable" | "demo";
+  serviceLatency: {
+    samples: number; p99UpperMs: number | null; overflowAboveMs: number;
+    population: "all_http_handlers"; window: "since_process_start";
+  } | null;
   volumeByService: NamedValue[];
-  tiles: { ingest: MetricTile; errors: MetricTile; p99: MetricTile; stored: MetricTile };
+  tiles: { ingest: MetricTile; errors: MetricTile; p99: MetricTile | null; stored: MetricTile };
 }
 
 export interface Alert {

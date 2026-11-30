@@ -852,6 +852,32 @@ impl HttpMetrics {
         self.latency_count.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Finite upper bound of the nearest-rank p99 across completed HTTP handlers.
+    /// The extra counter contains durations above the largest finite bucket.
+    fn http_latency(&self) -> Value {
+        let counts = self
+            .latency
+            .each_ref()
+            .map(|bucket| bucket.load(Ordering::Relaxed));
+        let samples: u64 = counts.iter().sum();
+        let rank = samples - samples / 100;
+        let mut cumulative = 0;
+        let upper_ms = LATENCY_BUCKETS_MS
+            .iter()
+            .zip(counts)
+            .find_map(|(&bound, count)| {
+                cumulative += count;
+                (rank > 0 && cumulative >= rank).then_some(bound)
+            });
+        json!({
+            "samples": samples,
+            "p99UpperMs": upper_ms,
+            "overflowAboveMs": LATENCY_BUCKETS_MS.last(),
+            "population": "all_http_handlers",
+            "window": "since_process_start",
+        })
+    }
+
     /// Render Prometheus text exposition format.
     fn render(&self) -> String {
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
@@ -3184,7 +3210,6 @@ async fn h_metrics(State(st): State<AppState>) -> ApiResult {
     let interval_secs = ((max_ts - min_ts).max(1) / 60 / 1000).max(1) as f64;
     let mut ingest_rate: Vec<f64> = Vec::new();
     let mut error_rate: Vec<f64> = Vec::new();
-    let mut p99: Vec<f64> = Vec::new();
     let mut total_events = 0i64;
     let mut total_errors = 0i64;
     for b in &aggregates.histogram {
@@ -3199,8 +3224,6 @@ async fn h_metrics(State(st): State<AppState>) -> ApiResult {
             0.0
         };
         error_rate.push(er);
-        // No latency field in logs yet, so p99 is MODELED from error rate.
-        p99.push(800.0 + er * 18.0);
     }
 
     let avg = |v: &[f64]| {
@@ -3225,13 +3248,15 @@ async fn h_metrics(State(st): State<AppState>) -> ApiResult {
     Ok(Json(json!({
         "ingestRate": ingest_rate,
         "errorRate": error_rate,
-        "p99": p99, // modeled (no real latency field yet)
+        "p99": null,
+        "p99Source": "unavailable",
+        "serviceLatency": st.metrics.http_latency(),
         "volumeByService": volume_by_service,
         "tiles": {
             "stored": { "value": format!("{total_gib:.2}"), "unit": "GB", "delta": 0.0 },
             "ingest": { "value": format!("{:.0}", avg(&ingest_rate)), "unit": "ev/s", "delta": 0.0 },
             "errors": { "value": format!("{overall_err:.1}"), "unit": "%", "delta": 0.0 },
-            "p99":    { "value": format!("{:.2}", avg(&p99) / 1000.0), "unit": "s", "delta": 0.0 },
+            "p99": null,
         },
         "dashboardSnapshotHits": st.dashboard_cache.as_ref()
             .map_or(0, |cache| cache.hits.load(Ordering::Relaxed)),
@@ -4199,6 +4224,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn service_p99_uses_measured_buckets_and_reports_overflow() {
+        let m = HttpMetrics::new();
+        assert!(m.http_latency()["p99UpperMs"].is_null());
+        for _ in 0..99 {
+            m.observe(8.0, 200);
+        }
+        m.observe(11_000.0, 503);
+        let measured = m.http_latency();
+        assert_eq!(measured["samples"], 100);
+        assert_eq!(measured["p99UpperMs"], 10.0);
+        m.observe(12_000.0, 200);
+        let overflow = m.http_latency();
+        assert_eq!(overflow["samples"], 101);
+        assert!(overflow["p99UpperMs"].is_null());
+        assert_eq!(overflow["overflowAboveMs"], 10_000.0);
+    }
+
     #[tokio::test]
     async fn dashboard_snapshot_refreshes_after_ingest_and_compaction() {
         let store: Store = Arc::new(object_store::memory::InMemory::new());
@@ -4223,6 +4266,10 @@ mod tests {
 
         let first = metrics(&st).await;
         assert_eq!(first["dashboardSnapshotHits"], 0);
+        assert_eq!(first["p99Source"], "unavailable");
+        assert_eq!(first.get("p99"), Some(&Value::Null));
+        assert_eq!(first["tiles"].get("p99"), Some(&Value::Null));
+        assert_eq!(first["serviceLatency"]["samples"], 0);
         let hit = metrics(&st).await;
         assert_eq!(hit["dashboardSnapshotHits"], 1);
         assert_eq!(first["ingestRate"], hit["ingestRate"]);
