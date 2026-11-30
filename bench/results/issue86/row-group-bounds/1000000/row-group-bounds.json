@@ -1,0 +1,91 @@
+{
+  "rows": 1000000,
+  "oracle": {
+    "dense": {
+      "exact_kth_ts_ms": 1795767138483,
+      "required_groups": 5,
+      "total_groups": 10,
+      "required_compressed_bytes": 6094086,
+      "total_compressed_bytes": 17375517
+    },
+    "sparse": {
+      "exact_kth_ts_ms": 1795766838093,
+      "required_groups": 5,
+      "total_groups": 10,
+      "required_compressed_bytes": 6094086,
+      "total_compressed_bytes": 17375517
+    }
+  },
+  "row_groups": [
+    {
+      "file": "bench/hot/c1-00000-f18a91a0e1f8059b.parquet",
+      "group": 0,
+      "rows": 58824,
+      "max_ts": 1795767239973,
+      "compressed_bytes": 1092198
+    },
+    {
+      "file": "bench/warm/c1-00000-bbaf376b0016bfe0.parquet",
+      "group": 0,
+      "rows": 131072,
+      "max_ts": 1795764824907,
+      "compressed_bytes": 2246482
+    },
+    {
+      "file": "bench/warm/c1-00000-bbaf376b0016bfe0.parquet",
+      "group": 1,
+      "rows": 131072,
+      "max_ts": 1795765409817,
+      "compressed_bytes": 2251484
+    },
+    {
+      "file": "bench/warm/c1-00000-bbaf376b0016bfe0.parquet",
+      "group": 2,
+      "rows": 131072,
+      "max_ts": 1795766009997,
+      "compressed_bytes": 2258555
+    },
+    {
+      "file": "bench/warm/c1-00000-bbaf376b0016bfe0.parquet",
+      "group": 3,
+      "rows": 131072,
+      "max_ts": 1795766579634,
+      "compressed_bytes": 2247947
+    },
+    {
+      "file": "bench/warm/c1-00000-bbaf376b0016bfe0.parquet",
+      "group": 4,
+      "rows": 131072,
+      "max_ts": 1795767164538,
+      "compressed_bytes": 2254190
+    },
+    {
+      "file": "bench/warm/c1-00000-bbaf376b0016bfe0.parquet",
+      "group": 5,
+      "rows": 16908,
+      "max_ts": 1795767239997,
+      "compressed_bytes": 327290
+    },
+    {
+      "file": "bench/cold/c2-00000-1515f93ed9dd293a.parquet",
+      "group": 0,
+      "rows": 131072,
+      "max_ts": 1795765702266,
+      "compressed_bytes": 2276963
+    },
+    {
+      "file": "bench/cold/c2-00000-1515f93ed9dd293a.parquet",
+      "group": 1,
+      "rows": 131072,
+      "max_ts": 1795767164541,
+      "compressed_bytes": 2284945
+    },
+    {
+      "file": "bench/cold/c2-00000-1515f93ed9dd293a.parquet",
+      "group": 2,
+      "rows": 6764,
+      "max_ts": 1795767239988,
+      "compressed_bytes": 135463
+    }
+  ]
+}
