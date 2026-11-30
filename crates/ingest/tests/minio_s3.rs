@@ -422,7 +422,12 @@ async fn losing_compaction_cannot_overwrite_the_winning_bin() {
     reset(&store, TABLE).await;
     let winner = Ingestor::new(store.clone(), TABLE);
     let loser = Ingestor::new(store.clone(), TABLE);
-    let rows = records("api", 6);
+    const TAIL_MARKER: &str = "quartz-zebra";
+    let mut rows = records("api", 6);
+    for row in &mut rows[4..] {
+        row.message.push(' ');
+        row.message.push_str(TAIL_MARKER);
+    }
     let inputs = winner
         .ingest(
             rows.clone(),
@@ -461,6 +466,13 @@ async fn losing_compaction_cannot_overwrite_the_winning_bin() {
     assert_eq!(manifest.compaction_gen, generation + 1);
     assert_eq!(manifest.files.len(), 2);
     assert_eq!(manifest.files[1].path, inputs[2].path);
+    // A stale index from the losing six-row bin also matches all four winning
+    // rows. Only the untouched input should match the tail marker.
+    let tail_pred = [verdigris_core::manifest::Predicate::message_contains(
+        TAIL_MARKER,
+    )];
+    assert!(!manifest.files[0].may_match(&tail_pred));
+    assert!(manifest.files[1].may_match(&tail_pred));
     for (file, expected) in manifest.files.iter().zip([&rows[..4], &rows[4..]]) {
         let bytes = store
             .get(&ObjPath::from(file.path.as_str()))
