@@ -412,3 +412,100 @@ async fn concurrent_writers_preserve_all_rows() {
         "every acked row must be readable back out of the bucket"
     );
 }
+
+/// Force two preparations to write different first bins for the same generation.
+#[tokio::test]
+#[ignore = "needs a live S3 endpoint (Frostbyte or MinIO): CI-only lane"]
+async fn losing_compaction_cannot_overwrite_the_winning_bin() {
+    const TABLE: &str = "issue-58/competing-compactors";
+    let store = s3_store();
+    reset(&store, TABLE).await;
+    let winner = Ingestor::new(store.clone(), TABLE);
+    let loser = Ingestor::new(store.clone(), TABLE);
+    const TAIL_MARKER: &str = "quartz-zebra";
+    let mut rows = records("api", 6);
+    for row in &mut rows[4..] {
+        row.message.push(' ');
+        row.message.push_str(TAIL_MARKER);
+    }
+    let inputs = winner
+        .ingest(
+            rows.clone(),
+            &RoutingConfig::default(),
+            BatchPolicy {
+                max_rows: 2,
+                max_bytes: usize::MAX,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(inputs.len(), 3);
+    let generation = winner.load_manifest().await.unwrap().compaction_gen;
+
+    // Both preparations see the same manifest. The first writes a four-row
+    // bin and leaves the last input alone. The second writes a six-row bin.
+    // If keys only encode generation and sequence, the second PUT clobbers
+    // the first even though the second compactor never publishes.
+    let first_two_bytes = inputs[0].bytes + inputs[1].bytes;
+    let four_rows = winner
+        .prepare_compaction(first_two_bytes, usize::MAX)
+        .await
+        .unwrap();
+    let six_rows = loser
+        .prepare_compaction(u64::MAX, usize::MAX)
+        .await
+        .unwrap();
+    assert!(winner
+        .publish_compaction(four_rows)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(loser.publish_compaction(six_rows).await.unwrap().is_none());
+
+    let manifest = loser.load_manifest_with_trigrams().await.unwrap();
+    assert_eq!(manifest.compaction_gen, generation + 1);
+    assert_eq!(manifest.files.len(), 2);
+    assert_eq!(manifest.files[1].path, inputs[2].path);
+    // A stale index from the losing six-row bin also matches all four winning
+    // rows. Only the untouched input should match the tail marker.
+    let tail_pred = [verdigris_core::manifest::Predicate::message_contains(
+        TAIL_MARKER,
+    )];
+    assert!(!manifest.files[0].may_match(&tail_pred));
+    assert!(manifest.files[1].may_match(&tail_pred));
+    for (file, expected) in manifest.files.iter().zip([&rows[..4], &rows[4..]]) {
+        let bytes = store
+            .get(&ObjPath::from(file.path.as_str()))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(file.bytes, bytes.len() as u64);
+        assert_eq!(file.rows, expected.len() as u64);
+        assert_eq!(file.min_ts, expected.first().unwrap().ts_millis);
+        assert_eq!(file.max_ts, expected.last().unwrap().ts_millis);
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+        assert_eq!(file.row_groups, reader.metadata().num_row_groups() as u64);
+        let batches = reader
+            .build()
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let expected_batch = verdigris_ingest::encode::records_to_batch(expected).unwrap();
+        let actual = arrow::compute::concat_batches(&expected_batch.schema(), &batches).unwrap();
+        assert_eq!(actual, expected_batch, "decoded rows in {}", file.path);
+        assert!(
+            file.message_trigrams.is_some(),
+            "missing index for {}",
+            file.path
+        );
+        for row in expected {
+            let pred = verdigris_core::manifest::Predicate::message_contains(&row.message);
+            assert!(
+                file.may_match(&[pred]),
+                "indexed file excluded a stored row"
+            );
+        }
+    }
+}
