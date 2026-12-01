@@ -1,0 +1,30 @@
+name: MinIO three-writer failover
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'bench/ha/**'
+      - '.github/workflows/minio-ha.yml'
+permissions:
+  contents: read
+jobs:
+  failover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build the benchmark image
+        run: docker build -f bench/Dockerfile.vdg -t verdigris-ha:local .
+      - name: Crash one writer at the manifest publication boundary
+        env:
+          OUT: ${{ runner.temp }}/ha
+          VDG_IMAGE: verdigris-ha:local
+        run: bash bench/ha/run.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: three-writer-failover
+          path: ${{ runner.temp }}/ha
+          retention-days: 7
