@@ -1,61 +1,86 @@
 /* ═══════════════════════════════════════════════════════════════════
-   uPlot canvas renderer — the SCALE path for time-series.
+   uPlot canvas renderer: the SCALE path for time-series.
 
-   Canvas, ~40KB, built for real-time metric/log dashboards with thousands–
-   millions of points. One <canvas>, no per-point DOM. Hand it columnar data
-   (x[], y[]) — ideally straight from an Arrow column — and it draws fast.
-
-   This component owns the uPlot lifecycle (create / resize / update / destroy)
-   and exposes a plain props API so pages stay renderer-agnostic.
+   One <canvas>, no per-point DOM. Hand it a columnar y[] (ideally straight
+   from an Arrow column) and it draws fast. This component owns the uPlot
+   lifecycle and re-reads the design tokens when the color scheme changes,
+   because a canvas can't inherit CSS variables.
    ═══════════════════════════════════════════════════════════════════ */
-import { onCleanup, onMount, createEffect } from "solid-js";
+import { createEffect, createSignal, on, onCleanup, onMount, Show } from "solid-js";
 import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
 
-export function UPlotChart(props: {
-  /** y-series values. x is synthesized as 0..n unless `x` is provided. */
+export function TimeSeries(props: {
+  title: string;
+  /** Equal-interval samples, oldest first. */
   data: number[];
-  x?: number[];
-  color?: string;
-  fill?: string;
+  format: (n: number) => string;
   height?: number;
-  max?: number;
+  /** Design token for the line, e.g. "--error". */
+  token?: string;
 }) {
   let host!: HTMLDivElement;
   let plot: uPlot | null = null;
+  const [hover, setHover] = createSignal<number | null>(null);
+  const height = () => props.height ?? 200;
+  const last = () => props.data[props.data.length - 1];
+  const hovered = () => { const h = hover(); return h === null ? undefined : props.data[h]; };
 
   const build = () => {
-    const n = props.data.length;
-    const xs = props.x ?? Array.from({ length: n }, (_, i) => i);
-    const color = props.color ?? "#46c9ab";
-    const opts: uPlot.Options = {
+    plot?.destroy();
+    plot = null;
+    if (props.data.length < 2) return;
+    const css = getComputedStyle(document.documentElement);
+    const token = (name: string) => css.getPropertyValue(name).trim();
+    const axisText = token("--text-2"), grid = token("--line"), bg = token("--bg");
+    const line = token(props.token ?? "--warm");
+    plot = new uPlot({
       width: host.clientWidth || 560,
-      height: props.height ?? 150,
-      cursor: { y: false, points: { size: 6 } },
+      height: height(),
+      padding: [8, 0, 8, 0],
       legend: { show: false },
-      scales: { x: { time: false }, y: props.max ? { range: [0, props.max] } : {} },
+      cursor: { y: false, drag: { x: false, y: false }, points: { size: 8, fill: line, stroke: bg, width: 2 } },
+      // Zero baseline, scaled to the data so no sample is ever clipped.
+      scales: { x: { time: false }, y: { range: (_u, _min, max) => [0, (max || 1) * 1.1] } },
       axes: [
-        { stroke: "#61776e", grid: { stroke: "#1e2823", width: 1 }, ticks: { stroke: "#1e2823" }, font: "11px ui-monospace, monospace" },
-        { stroke: "#61776e", grid: { stroke: "#1e2823", width: 1 }, ticks: { stroke: "#1e2823" }, size: 44, font: "11px ui-monospace, monospace" },
+        { show: false },
+        { stroke: axisText, grid: { stroke: grid, width: 1 }, ticks: { show: false }, size: 52, space: 36, font: '12px "Geist Variable", system-ui, sans-serif' },
       ],
-      series: [
-        {},
-        { stroke: color, width: 2, fill: props.fill ?? "rgba(70,201,171,0.14)", points: { show: false } },
-      ],
-    };
-    if (plot) plot.destroy();
-    plot = new uPlot(opts, [xs, props.data], host);
+      series: [{}, { stroke: line, width: 2, points: { show: false } }],
+      hooks: { setCursor: [(u) => setHover(u.cursor.idx ?? null)] },
+    }, [props.data.map((_, i) => i), props.data], host);
   };
 
   onMount(() => {
-    build();
-    const ro = new ResizeObserver(() => plot && plot.setSize({ width: host.clientWidth, height: props.height ?? 150 }));
+    const ro = new ResizeObserver(() => plot?.setSize({ width: host.clientWidth, height: height() }));
     ro.observe(host);
-    onCleanup(() => { ro.disconnect(); plot?.destroy(); plot = null; });
+    const scheme = matchMedia("(prefers-color-scheme: dark)");
+    scheme.addEventListener("change", build);
+    onCleanup(() => {
+      ro.disconnect();
+      scheme.removeEventListener("change", build);
+      plot?.destroy();
+      plot = null;
+    });
   });
+  createEffect(on(() => props.data, build));
 
-  // rebuild when the data identity changes
-  createEffect(() => { props.data; if (plot) build(); });
-
-  return <div ref={host} style={{ width: "100%" }} />;
+  return (
+    <figure>
+      <figcaption class="chart-head">
+        <h2>{props.title}</h2>
+        <Show when={props.data.length > 1}>
+          <span class="readout">
+            {hovered() === undefined ? "Latest" : `Sample ${hover()! + 1} of ${props.data.length}`}: <b>{props.format(hovered() ?? last())}</b>
+          </span>
+        </Show>
+      </figcaption>
+      <Show when={props.data.length < 2}><div class="state">Not enough data to draw a trend yet.</div></Show>
+      <div class="plot" ref={host} role="img"
+        aria-label={props.data.length > 1
+          ? `${props.title}, oldest to newest. Lowest ${props.format(Math.min(...props.data))}, highest ${props.format(Math.max(...props.data))}, latest ${props.format(last())}.`
+          : props.title} />
+      <Show when={props.data.length > 1}><div class="chart-ends"><span style={{ "padding-left": "52px" }}>Oldest</span><span>Newest</span></div></Show>
+    </figure>
+  );
 }

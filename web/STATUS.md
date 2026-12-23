@@ -1,6 +1,14 @@
 # Verdigris Frontend — Status & Roadmap
 
-Master status doc for the UI work. Last updated 2026-07-04.
+Master status doc for the UI work. Last updated 2026-12-23.
+
+> **2026-12-23 update:** the `web/` interface was rebuilt: Geist type (self-hosted, no CDN), a
+> neutral palette, light and dark from the system setting, and a phone layout. Verdigris keeps
+> its own mark and color: chrome is neutral, and copper → verdigris → slate encodes
+> hot → warm → cold. The data seam and routes are unchanged, except that `estimate` now sends
+> the query so the quote covers only the files it would read. Controls with no backend behind
+> them were removed (Settings is read-only until there is a write endpoint). `web/` and the
+> prototype no longer share a visual language.
 
 > **2026-07-04 update:** `web/` is now wired to the live backend end-to-end when served by
 > `vdg` (via `/config.json` → `useMocks:false`, flat on-prem paths). Live Tail streams from
@@ -19,7 +27,7 @@ There are **two frontends** in this repo, on purpose:
 | **Data** | Wired to the **live backend** (`USE_MOCKS=false` in `api.js`) | **Mock mode** (`useMocks:true`); live swap is one flag |
 | **Purpose** | Fast iteration, visual + contract reference | The scale architecture we ship: virtualization, canvas charts, multi-tenant, on-prem |
 
-The prototype is the reference; `web/` is where the real product goes. Both render the same 8 pages and share the same design language and data contract.
+The prototype is the reference; `web/` is where the real product goes. Both render the same 8 pages from the same data contract.
 
 ---
 
@@ -41,10 +49,10 @@ The prototype is the reference; `web/` is where the real product goes. Both rend
 - **Decoupling seams in place:**
   - Data — `lib/api.ts` (+ `transport.ts`, `mock.ts`): the single backend swap point. Mock-vs-HTTP per config.
   - Deployment/tenancy — `config/runtime.ts`: cloud / on-prem / airgap, orgs, envs, feature flags via `/config.json`.
-  - Charts — `charts/index.ts`: SVG (low-density) + uPlot canvas (time-series). Swap per chart here.
-  - Design tokens — `:root` in `ui/app.css`.
+  - Charts — `charts/index.ts`: DOM (low-density) + uPlot canvas (time-series). Swap per chart here.
+  - Design tokens — `:root` in `ui/app.css`, with a dark override. Never hardcode colors elsewhere.
 - **Scale primitives working:** virtualized log table (`@tanstack/solid-virtual`, ~30 of N rows in DOM), uPlot canvas charts on Dashboards/Pipelines.
-- **Multi-tenant routing:** `/:org/:env/:page`; org+env switcher in the sidebar. On-prem single-org works (config-driven).
+- **Multi-tenant routing:** `/:org/:env/:page`; org+env selects in the sidebar. On-prem single-org works (config-driven).
 - **Arrow path scaffolded:** `lib/arrow.ts` + content-negotiation in `transport.ts` (asks for Arrow, decodes to rows, falls back to JSON).
 - Contract is typed in `lib/types.ts` — the authoritative shape spec.
 

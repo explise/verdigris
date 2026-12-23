@@ -1,52 +1,58 @@
-/* Dashboards — time-series via the uPlot (canvas) seam = the scale path.
-   Charts get pre-aggregated series from the api; uPlot draws them on canvas. */
-import { createResource, Show } from "solid-js";
-import { useApi } from "@/store";
-import { ViewHead, Card, CardHead, Stat } from "@/ui/primitives";
-import { TimeSeries, HBars } from "@/charts";
+/* Dashboards — pre-aggregated series from the api, drawn on canvas by uPlot. */
+import { createResource, onCleanup, Show } from "solid-js";
+import type { Api } from "@/lib/api";
+import type { Metrics, MetricTile } from "@/lib/types";
+import { Loaded, PageHead, Section, Stat } from "@/ui/primitives";
+import { Bars, TimeSeries } from "@/charts";
+import { count, fmtBytes } from "@/lib/format";
 
-export default function Dashboards() {
-  const api = useApi();
-  const [m] = createResource(() => api(), (a) => a.metrics());
+const REFRESH_MS = 30_000;
 
-  const httpP99 = () => {
-    const h = m()?.serviceLatency;
-    if (!h?.samples) return "—";
-    return h.p99UpperMs == null ? `> ${h.overflowAboveMs}` : `≤ ${h.p99UpperMs}`;
-  };
+const change = (t: MetricTile) =>
+  t.delta ? `${t.delta > 0 ? "Up" : "Down"} ${Math.abs(t.delta)}% from 1 hour ago` : undefined;
 
-  const delta = (d: number, invert = false) => {
-    const good = invert ? d < 0 : d > 0;
-    return <span class={`delta ${good ? "up" : "down"}`}>{d > 0 ? "▲" : "▼"} {Math.abs(d)}% <span class="muted" style={{ "font-weight": 500 }}>vs 1h ago</span></span>;
-  };
+const httpP99 = (h: Metrics["serviceLatency"]) =>
+  !h?.samples ? "—" : h.p99UpperMs == null ? `>${count(h.overflowAboveMs)}` : `≤${count(h.p99UpperMs)}`;
+
+const rate = (n: number) => `${n.toLocaleString("en-US", { maximumFractionDigits: n < 10 ? 2 : 0 })} events/s`;
+const pct = (n: number) => `${n.toFixed(1)}%`;
+
+export default function Dashboards(props: { api: Api }) {
+  const [m, { refetch }] = createResource(() => props.api.metrics());
+  const timer = setInterval(() => { if (!document.hidden) refetch(); }, REFRESH_MS);
+  onCleanup(() => clearInterval(timer));
 
   return (
-    <>
-      <ViewHead title="Dashboards" sub="Last 1 hour · auto-refresh 30s"
-        actions={<div class="seg"><button>1h</button><button class="on">6h</button><button>24h</button><button>7d</button></div>} />
-      <Show when={m()} fallback={<div class="empty">loading…</div>}>
-        <div class="view-body">
-          <div class="grid cols-4" style={{ "margin-bottom": "16px" }}>
-            <Stat label="Ingest rate" value={m()!.tiles.ingest.value} unit={m()!.tiles.ingest.unit} delta={delta(m()!.tiles.ingest.delta)} />
-            <Stat label="Error rate" value={m()!.tiles.errors.value} unit={m()!.tiles.errors.unit} delta={delta(m()!.tiles.errors.delta)} />
-            <Stat label="Verdigris HTTP p99" value={httpP99()} unit={m()!.serviceLatency?.samples ? "ms" : undefined}
-              delta={`${m()!.serviceLatency?.samples ?? 0} requests · all routes since process start`} />
-            <Stat label="Stored (30d)" value={m()!.tiles.stored.value} unit={m()!.tiles.stored.unit} delta={delta(m()!.tiles.stored.delta)} />
-          </div>
-          <div class="grid cols-2" style={{ "margin-bottom": "16px" }}>
-            <Card><CardHead title="Ingest rate" hint="events / sec · canvas" /><TimeSeries data={m()!.ingestRate} color="#46c9ab" max={1800} /></Card>
-            <Card><CardHead title="Error rate" hint="% of events" /><TimeSeries data={m()!.errorRate} color="#e36a6a" fill="rgba(227,106,106,0.12)" max={12} /></Card>
-          </div>
-          <div class="grid cols-2">
-            <Card><CardHead title="Log-event p99 latency" />
-              <Show when={m()!.p99Source === "demo" && m()!.p99} fallback={<div class="empty">No measured log-event duration.</div>}>
-                {(series) => <TimeSeries data={series()} color="#dca041" fill="rgba(220,160,65,0.12)" max={2000} />}
-              </Show>
-            </Card>
-            <Card><CardHead title="Log volume by service" hint="GB / 24h" /><HBars items={m()!.volumeByService.map((s) => ({ name: s.name, value: s.gb, label: s.gb + " GB" }))} /></Card>
-          </div>
+    <div class="page">
+      <PageHead title="Dashboards" sub="Ingest and error trends across all stored logs. Refreshes every 30 seconds." />
+      <Loaded of={m} retry={refetch}>{(d) => <>
+        <dl class="stats">
+          <Stat label="Average ingest rate" value={d().tiles.ingest.value} unit={d().tiles.ingest.unit.replace("ev/s", "events/s")} detail={change(d().tiles.ingest)} />
+          <Stat label="Error rate" value={d().tiles.errors.value} unit={d().tiles.errors.unit} detail={change(d().tiles.errors)} />
+          <Stat label="Stored" value={d().tiles.stored.value} unit={d().tiles.stored.unit} detail={change(d().tiles.stored)} />
+          <Stat label="Verdigris HTTP latency, p99" value={httpP99(d().serviceLatency)} unit={d().serviceLatency?.samples ? "ms" : undefined}
+            detail={d().serviceLatency?.samples ? `${count(d().serviceLatency!.samples)} requests since this process started` : "No requests measured yet"} />
+        </dl>
+        <section class="section">
+          <TimeSeries title="Ingest rate" data={d().ingestRate} format={rate} height={260} />
+        </section>
+        <div class="split">
+          <section class="section"><TimeSeries title="Error rate" data={d().errorRate} format={pct} token="--error" /></section>
+          <Show when={d().p99Source === "demo" && d().p99} fallback={<Volume of={d()} />}>
+            {(p99) => <section class="section"><TimeSeries title="Log event duration, p99" data={p99()} format={(n) => `${count(Math.round(n))} ms`} /></section>}
+          </Show>
         </div>
-      </Show>
-    </>
+        <Show when={d().p99Source === "demo" && d().p99}><Volume of={d()} /></Show>
+      </>}</Loaded>
+    </div>
+  );
+}
+
+function Volume(props: { of: Metrics }) {
+  const items = () => [...props.of.volumeByService].sort((a, b) => b.gb - a.gb).map((s) => ({ name: s.name, value: s.gb, label: fmtBytes(s.gb) }));
+  return (
+    <Section title="Stored volume by service" sub="Estimated from each service’s share of events.">
+      <Show when={items().length} fallback={<p class="muted">No services have sent logs yet.</p>}><Bars items={items()} /></Show>
+    </Section>
   );
 }

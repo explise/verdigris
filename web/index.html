@@ -3,14 +3,17 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)" />
   <title>Verdigris</title>
   <link rel="icon" href="/favicon.svg" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@600&display=swap" />
   <!--
+    Fonts are bundled (see src/main.tsx), never fetched from a CDN: air-gapped
+    installs must render identically.
+
     Runtime deployment config. The host (cloud control plane OR on-prem chart)
-    serves /config.json to decouple build from deployment. This inline default
+    serves /config.json to decouple build from deployment. The inline default
     is only used in dev / when /config.json is absent. See src/config/runtime.ts.
   -->
 </head>

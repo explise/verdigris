@@ -1,88 +1,84 @@
 import { createResource, createSignal, For, Show } from "solid-js";
-import { useApi } from "@/store";
-import { ViewHead, Card, CardHead, Stat } from "@/ui/primitives";
-import { Donut, HBars, AreaSVG } from "@/charts";
+import type { Api } from "@/lib/api";
+import type { Cost as CostData, TierId } from "@/lib/types";
+import { Loaded, PageHead, Section, Segmented, Stat, Tier } from "@/ui/primitives";
+import { Bars, Columns } from "@/charts";
+import type { Column } from "@/charts/dom";
 import { fmtBytes, usd } from "@/lib/format";
 
-// Fallback swatch colors (design tokens) for breakdown items the backend
-// returns without a `color`. Picked by index so segments stay distinct.
-const FALLBACK_COLORS = ["var(--hot)", "var(--warm)", "var(--cold)", "var(--copper)", "var(--error)"];
+const DAY = 86_400_000;
+const day = (ms: number) => new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 
-export default function Cost() {
-  const api = useApi();
-  // 7d/30d/90d projection horizon — re-fetches cost when changed.
+/** Place samples on a true calendar axis so an unsampled day shows as a gap. */
+function spendColumns(c: CostData): Column[] {
+  const dates = c.spendDaysUtcMs;
+  if (!dates?.length) return c.spendSeries.map((value, i) => ({ value, label: `Day ${i + 1}` }));
+  const byDay = new Map(dates.map((ms, i) => [Math.round(ms / DAY), c.spendSeries[i]]));
+  const first = Math.round(dates[0] / DAY), last = Math.round(dates[dates.length - 1] / DAY);
+  return Array.from({ length: last - first + 1 }, (_, i) => ({ value: byDay.get(first + i) ?? null, label: day((first + i) * DAY) }));
+}
+
+const tierOf = (label: string) => /^(hot|warm|cold)\b/i.exec(label)?.[1].toLowerCase() as TierId | undefined;
+
+export default function Cost(props: { api: Api }) {
   const [days, setDays] = createSignal(30);
-  const [c] = createResource(() => ({ a: api(), d: days() }), ({ a, d }) => a.cost(d));
-  const savings = () => Math.round((1 - c()!.vsHosted.ours / c()!.vsHosted.hosted) * 100);
-  // breakdown may omit `color` on real data → fall back to a token per index.
-  const breakdown = () => c()!.breakdown.map((b, i) => ({ ...b, color: b.color || FALLBACK_COLORS[i % FALLBACK_COLORS.length] }));
-  // "Glacier retrieval" line may be absent → don't `!`-deref a missing find().
-  const retrievalUsd = () => c()!.breakdown.find((b) => b.label.toLowerCase().includes("retrieval"))?.usd ?? 0;
-  // `lastMonth` is a full-month figure; scale it to the selected window so the
-  // delta compares like for like (a 7d projection vs a 30d bill is meaningless).
-  const lastMonthWindow = () => c()!.lastMonth * days() / 30;
-  const over = () => c()!.projected > lastMonthWindow();
+  const [c, { refetch }] = createResource(days, (d) => props.api.cost(d));
 
   return (
-    <>
-      <ViewHead title="Cost" sub="Live spend across storage + compute"
-        actions={<div class="seg">
-          <For each={[7, 30, 90]}>{(d) => (
-            <button class={days() === d ? "on" : ""} onClick={() => setDays(d)}>{d}d</button>
-          )}</For>
-        </div>} />
-      <Show when={c()} fallback={<div class="empty">loading…</div>}>
-        <div class="view-body">
-          <div class="grid cols-4" style={{ "margin-bottom": "16px" }}>
-            <Stat label="Month to date" value={usd(c()!.monthToDate)} delta={<span class="delta flat">across all tiers</span>} />
-            <Stat label={`Projected (${days()}d)`} value={usd(c()!.projected)} delta={<span class={`delta ${over() ? "down" : "up"}`}>{over() ? "▲" : "▼"} vs {usd(lastMonthWindow())} same window last mo</span>} />
-            <Stat label="Glacier retrieval" value={usd(retrievalUsd())} delta={<span class="delta flat">pay only when queried</span>} />
-            <Stat label="vs hosted SaaS (est)" class="" value={<span style={{ color: "var(--copper-bright)" }}>{savings()}%</span>} delta={<span class="delta up">cheaper · same volume</span>} />
+    <div class="page">
+      <PageHead title="Cost" sub="Estimated from what is stored and what has been queried. Your AWS bill is the final figure."
+        actions={<Segmented label="Time range" value={days()} onChange={setDays}
+          options={[7, 30, 90].map((d) => ({ value: d, label: `${d} days` }))} />} />
+      <Loaded of={c} retry={refetch}>{(d) => {
+        const range = () => d().rangeDays ?? days();
+        const columns = () => spendColumns(d());
+        const total = () => d().spendSeries.reduce((a, b) => a + b, 0);
+        const saving = () => (d().vsHosted.hosted > 0 ? Math.round((1 - d().vsHosted.ours / d().vsHosted.hosted) * 100) : 0);
+        return <>
+          <dl class="stats">
+            <Stat label={`Projected, next ${range()} days`} value={usd(d().projected)} detail={`At the current rate of ${usd(d().monthToDate)} per month`} />
+            <Stat label={`Estimated, last ${range()} days`} value={columns().length ? usd(total()) : "—"} detail={`${d().spendSeries.length} ${d().spendSeries.length === 1 ? "day" : "days"} sampled`} />
+          </dl>
+          <div class="split">
+            <Section title="What makes up the rate" sub="Per month">
+              <Bars items={d().breakdown.map((b) => ({ name: b.label, value: b.usd, label: usd(b.usd), tier: tierOf(b.label), quiet: !tierOf(b.label) }))} />
+            </Section>
+            <Show when={d().vsHosted.hosted > 0}>
+              <Section title={saving() > 0 ? `${saving() > 99 ? "Over 99" : `About ${saving()}`}% less than a hosted log service` : "Compared with a hosted log service"} sub="Per month, same stored volume">
+                <Bars items={[
+                  { name: "Verdigris", value: d().vsHosted.ours, label: usd(d().vsHosted.ours) },
+                  { name: "Hosted service", value: d().vsHosted.hosted, label: usd(d().vsHosted.hosted), quiet: true },
+                ]} />
+                <p class="note">The hosted figure is an illustrative estimate, not a vendor quote.</p>
+              </Section>
+            </Show>
           </div>
-          <div class="grid cols-2" style={{ "margin-bottom": "16px" }}>
-            <Card class="pad-lg">
-              <CardHead title="Spend breakdown" hint="this month" />
-              <div class="row" style={{ gap: "26px", "align-items": "center" }}>
-                <Donut items={breakdown().map((b) => ({ color: b.color, value: b.usd }))} center={usd(c()!.monthToDate).replace(".00", "")} centerSub="month to date" />
-                <div style={{ flex: 1 }}><HBars items={breakdown().map((b) => ({ name: b.label, value: b.usd, label: usd(b.usd), color: b.color }))} /></div>
+          <section class="section">
+            <Show when={columns().length > 1} fallback={<><h2>Estimated daily spend</h2><p class="muted">The chart appears once there are two daily samples.</p></>}>
+              <Columns title="Estimated daily spend" items={columns()} format={usd} ends={[columns()[0].label, columns()[columns().length - 1].label]}
+                summary={<>Highest: <b>{usd(Math.max(...d().spendSeries))}</b></>} />
+              <p class="note">Each day combines one sample of active storage with retrieval estimates for that day’s recorded queries. Days without a sample are left empty.</p>
+            </Show>
+          </section>
+          <Section title="Largest recent queries" sub="Ranked by data scanned. Cold scans drive retrieval cost.">
+            <Show when={(d().expensiveQueries ?? []).length} fallback={<p class="muted">No queries have been recorded yet.</p>}>
+              <div class="table-wrap">
+                <table class="table">
+                  <caption class="sr-only">Largest recent queries</caption>
+                  <thead><tr><th scope="col">Query</th><th scope="col">Tier</th><th scope="col">Run by</th><th scope="col">When</th><th scope="col" class="num">Scanned</th><th scope="col" class="num">Cost</th></tr></thead>
+                  <tbody><For each={[...d().expensiveQueries].sort((a, b) => b.scanGB - a.scanGB)}>{(q) => (
+                    <tr>
+                      <td class="wide"><code>{q.q}</code></td><td><Tier id={q.tier} /></td>
+                      <td class="nowrap">{q.user}</td><td class="nowrap">{q.when}</td>
+                      <td class="num">{fmtBytes(q.scanGB)}</td><td class="num">{usd(q.usd)}</td>
+                    </tr>
+                  )}</For></tbody>
+                </table>
               </div>
-            </Card>
-            <Card class="pad-lg">
-              <CardHead title="Estimated daily spend" hint={`last ${days()} days · recorded UTC dates`} />
-              <Show when={(c()!.spendSeries ?? []).length > 1} fallback={<div class="empty" style={{ padding: "44px 0" }}>no spend history yet</div>}>
-                <Show when={c()!.spendDaysUtcMs} fallback={<AreaSVG data={c()!.spendSeries} max={Math.max(4, ...c()!.spendSeries)} />}>
-                  {(dates) => <div style={{ "max-height": "210px", "overflow-y": "auto" }}>
-                    <HBars items={dates().map((ms, i) => ({
-                      name: new Date(ms).toISOString().slice(0, 10), value: c()!.spendSeries[i],
-                      label: usd(c()!.spendSeries[i]),
-                    })).reverse()} />
-                  </div>}
-                </Show>
-              </Show>
-              <div style={{ "margin-top": "18px" }}><CardHead title="Sovereignty" /></div>
-              <p class="muted" style={{ "font-size": "12.5px", "line-height": 1.6, margin: 0 }}>Daily estimates combine a sample of active storage with retrieval estimates from recorded queries. Days without storage samples are omitted.</p>
-            </Card>
-          </div>
-          <Card class="pad-lg">
-            <CardHead title="Most expensive queries" hint="cold-tier scans drive retrieval cost" />
-            <table class="tbl">
-              <thead><tr><th>Query</th><th>Tier</th><th class="num">Scanned</th><th class="num">Cost</th><th>User</th><th>When</th></tr></thead>
-              <tbody>
-                <Show when={(c()!.expensiveQueries ?? []).length} fallback={<tr><td colspan="6" class="empty" style={{ padding: "24px" }}>no query history yet</td></tr>}>{null}</Show>
-                <For each={c()!.expensiveQueries ?? []}>{(q) => (
-                  <tr>
-                    <td class="mono" style={{ color: "var(--ink)" }}>{q.q}</td>
-                    <td><span class={`badge ${q.tier}`}>{q.tier}</span></td>
-                    <td class="num">{fmtBytes(q.scanGB)}</td>
-                    <td class="num" style={{ color: "var(--warn)" }}>{usd(q.usd)}</td>
-                    <td class="mono muted">{q.user}</td><td class="muted">{q.when}</td>
-                  </tr>
-                )}</For>
-              </tbody>
-            </table>
-          </Card>
-        </div>
-      </Show>
-    </>
+            </Show>
+          </Section>
+        </>;
+      }}</Loaded>
+    </div>
   );
 }
