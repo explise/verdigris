@@ -1,0 +1,51 @@
+{# The three strokes of the logo, projected onto parallel planes. #}
+<svg class="volume" viewBox="0 0 640 540" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="polish" x1=".1" y1="0" x2=".88" y2="1">
+      <stop stop-color="var(--glass-top)"/>
+      <stop offset=".32" stop-color="var(--glass-body)"/>
+      <stop offset=".67" stop-color="var(--glass-depth)"/>
+      <stop offset="1" stop-color="var(--glass-edge)"/>
+    </linearGradient>
+    <linearGradient id="facet" x1="0" y1="0" x2=".85" y2="1">
+      <stop stop-color="var(--glass-top)"/><stop offset=".34" stop-color="var(--glass-edge)"/>
+      <stop offset=".55" stop-color="var(--glass-body)"/><stop offset="1" stop-color="var(--glass-depth)"/>
+    </linearGradient>
+    <linearGradient id="rim" x1=".05" y1="0" x2=".4" y2="1">
+      <stop stop-color="var(--glass-light)"/><stop offset=".6" stop-color="var(--glass-edge)"/>
+      <stop offset="1" stop-color="var(--glass-top)"/>
+    </linearGradient>
+    <pattern id="cells" width=".65" height=".65" patternUnits="userSpaceOnUse">
+      <circle cx=".325" cy=".325" r=".09" fill="var(--glass-light)"/>
+    </pattern>
+    <g id="slice">
+      <path transform="matrix(7.6 1.42 0 8.4 0 0)" vector-effect="non-scaling-stroke"
+            d="M0 0h10l12 24-5 10Z M14 0h10l5 10-5 10Z M37 0h11L29 38H18Z"/>
+    </g>
+    <radialGradient id="field-fade">
+      <stop offset=".42" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="field" x="-60%" y="-60%" width="220%" height="220%">
+      <ellipse cx="337" cy="277" rx="416" ry="302" fill="url(#field-fade)"/>
+    </mask>
+    <pattern id="construction" width="74" height="74" patternUnits="userSpaceOnUse" patternTransform="matrix(1 .187 -1 .56 0 0)">
+      <path d="M0 74V0H74" fill="none" stroke="currentColor" stroke-width="1" opacity=".3"/>
+      <path d="M-6 0H6M0 -6V6M74 68V74H68" fill="none" stroke="currentColor" stroke-width="2"/>
+    </pattern>
+  </defs>
+  <g mask="url(#field)">
+    <rect x="-80" y="-50" width="850" height="650" fill="url(#construction)"/>
+    <g stroke="currentColor" fill="none" stroke-dasharray="3 5">
+      <path d="M-20 191L380 -33M-8 279L400 50M91 555L717 204M278 599L732 345M-60 115L710 259M170 13L737 119"/>
+    </g>
+  </g>
+  <g transform="translate(76 143)">
+    {% for i in range(18, 0, -1) -%}
+    <g transform="translate({{ i * 10 }},{{ i * -5.6 }})">
+      <use href="#slice" class="leaf{{ ' tracer' if i == 6 else '' }}" style="--index:{{ i }}"/>
+    </g>
+    {% endfor -%}
+    <use href="#slice" class="leaf face" style="--index:0"/>
+    <use href="#slice" fill="url(#cells)" opacity=".6"/>
+  </g>
+</svg>

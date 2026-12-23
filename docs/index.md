@@ -1,188 +1,166 @@
 ---
-title: Verdigris
-template: product.html
-description: Query logs in your own S3 bucket. Store events as Parquet, query them with SQL, and see what a scan will read before you run it.
+template: home.html
+description: Verdigris is an open-source log engine that stores logs as Parquet in your own S3 bucket and queries them in place with SQL.
+# Chronological warm samples in ms from issue63/matched-20m/trial-2-vdg.json.gz (79902345).
+trace_ms: [
+  15.31, 17.25, 18.69, 29.11, 16.63, 17.15, 12.32, 15.23, 16.42, 18.55,
+  16.79, 14.14, 17.90, 16.63, 15.54, 16.29, 14.83, 16.50, 17.74, 16.48,
+  29.10, 17.89, 12.55, 15.17, 18.49, 18.61, 16.54, 14.08, 19.48, 16.78,
+  15.59, 16.23, 14.83, 16.68, 17.92, 16.85, 15.78, 27.87, 12.91, 15.51,
+  16.24, 19.57, 16.71, 14.04, 18.34, 17.00, 15.04, 16.43, 15.02, 17.11,
+  17.74, 16.46, 15.89, 16.92, 12.74, 26.79, 18.12, 18.93, 16.72, 14.15,
+  18.40, 16.64, 15.03, 16.12, 15.13, 16.58, 18.17, 18.66, 15.60, 16.84,
+  12.67, 15.65, 24.51, 27.17, 16.36, 14.05, 18.06, 16.71, 15.07, 16.50,
+  14.76, 16.69, 18.34, 18.00, 16.27, 16.61, 12.56, 15.48, 16.97, 33.61,
+  18.74, 14.98, 18.46, 16.75, 14.93, 16.45, 15.01, 16.79, 18.45, 16.80,
+]
+hide:
+  - navigation
+  - toc
+  - footer
 ---
 
-<section class="hero">
-<div>
-<h1>Query the logs<br>in your <em>own bucket.</em></h1>
-<p>Verdigris is an open-source log engine for S3. Store events as Parquet, query them with SQL, and see what a scan will read before you run it.</p>
-<div class="actions"><a class="button" href="#quickstart">Run locally</a><a href="#engine">Explore the engine ↓</a></div>
-</div>
-<figure class="signal-art">
-  <div class="footsteps" role="img" aria-label="Sage INFO and amber WARN footprints continue along the main trail. Muted red ERROR footprints branch away.">
-    <i class="footprint info right" style="--x:4.8%;--y:52.6%;--turn:82deg;--ink-strength:0.57"></i>
-    <i class="footprint info left" style="--x:13.3%;--y:58.2%;--turn:88deg;--ink-strength:0.66"></i>
-    <i class="footprint info right" style="--x:20.3%;--y:54.0%;--turn:90deg;--ink-strength:0.63"></i>
-    <i class="footprint warn left" style="--x:28.0%;--y:58.7%;--turn:87deg;--ink-strength:0.51"></i>
-    <i class="footprint info right" style="--x:36.9%;--y:53.3%;--turn:82deg;--ink-strength:0.47"></i>
-    <i class="footprint info left" style="--x:44.5%;--y:56.5%;--turn:76deg;--ink-strength:0.57"></i>
-    <i class="footprint info right" style="--x:51.6%;--y:49.8%;--turn:74deg;--ink-strength:0.66"></i>
-    <i class="footprint info left" style="--x:60.1%;--y:52.1%;--turn:77deg;--ink-strength:0.63"></i>
-    <i class="footprint info right" style="--x:68.6%;--y:44.8%;--turn:83deg;--ink-strength:0.52"></i>
-    <i class="footprint info left" style="--x:75.6%;--y:47.2%;--turn:88deg;--ink-strength:0.47"></i>
-    <i class="footprint warn right" style="--x:83.3%;--y:40.7%;--turn:90deg;--ink-strength:0.56"></i>
-    <i class="footprint info left" style="--x:92.2%;--y:44.2%;--turn:87deg;--ink-strength:0.66"></i>
-    <i class="footprint info right" style="--x:6.5%;--y:64.8%;--turn:89deg;--ink-strength:0.73"></i>
-    <i class="footprint warn left" style="--x:14.1%;--y:70.1%;--turn:90deg;--ink-strength:0.72"></i>
-    <i class="footprint info right" style="--x:21.2%;--y:65.4%;--turn:86deg;--ink-strength:0.61"></i>
-    <i class="footprint info left" style="--x:29.7%;--y:69.4%;--turn:80deg;--ink-strength:0.55"></i>
-    <i class="footprint info right" style="--x:38.1%;--y:63.3%;--turn:75deg;--ink-strength:0.62"></i>
-    <i class="footprint info left" style="--x:45.1%;--y:66.0%;--turn:74deg;--ink-strength:0.73"></i>
-    <i class="footprint info right" style="--x:52.9%;--y:58.9%;--turn:78deg;--ink-strength:0.72"></i>
-    <i class="footprint info left" style="--x:61.8%;--y:61.1%;--turn:84deg;--ink-strength:0.61"></i>
-    <i class="footprint warn right" style="--x:69.3%;--y:54.0%;--turn:89deg;--ink-strength:0.55"></i>
-    <i class="footprint info left" style="--x:76.5%;--y:56.9%;--turn:90deg;--ink-strength:0.61"></i>
-    <i class="footprint info right" style="--x:85.0%;--y:51.0%;--turn:85deg;--ink-strength:0.73"></i>
-    <i class="footprint info left" style="--x:93.4%;--y:55.2%;--turn:79deg;--ink-strength:0.73"></i>
-    <i class="footprint info right" style="--x:7.6%;--y:76.7%;--turn:89deg;--ink-strength:0.81"></i>
-    <i class="footprint info left" style="--x:14.6%;--y:81.5%;--turn:85deg;--ink-strength:0.71"></i>
-    <i class="footprint info right" style="--x:22.5%;--y:76.2%;--turn:78deg;--ink-strength:0.62"></i>
-    <i class="footprint info left" style="--x:31.3%;--y:79.5%;--turn:74deg;--ink-strength:0.67"></i>
-    <i class="footprint info right" style="--x:38.8%;--y:72.9%;--turn:75deg;--ink-strength:0.79"></i>
-    <i class="footprint warn left" style="--x:46.0%;--y:75.2%;--turn:80deg;--ink-strength:0.81"></i>
-    <i class="footprint warn right" style="--x:54.6%;--y:67.9%;--turn:86deg;--ink-strength:0.71"></i>
-    <i class="footprint info left" style="--x:62.9%;--y:70.3%;--turn:90deg;--ink-strength:0.62"></i>
-    <i class="footprint info right" style="--x:69.9%;--y:63.6%;--turn:89deg;--ink-strength:0.67"></i>
-    <i class="footprint info left" style="--x:77.8%;--y:67.1%;--turn:84deg;--ink-strength:0.78"></i>
-    <i class="footprint info right" style="--x:86.6%;--y:61.8%;--turn:78deg;--ink-strength:0.81"></i>
-    <i class="footprint info left" style="--x:94.1%;--y:66.7%;--turn:74deg;--ink-strength:0.72"></i>
-    <i class="footprint info right" style="--x:8.3%;--y:88.2%;--turn:83deg;--ink-strength:0.81"></i>
-    <i class="footprint info left" style="--x:15.6%;--y:92.3%;--turn:77deg;--ink-strength:0.71"></i>
-    <i class="footprint info right" style="--x:24.2%;--y:86.3%;--turn:74deg;--ink-strength:0.72"></i>
-    <i class="footprint info left" style="--x:32.5%;--y:89.1%;--turn:76deg;--ink-strength:0.84"></i>
-    <i class="footprint warn right" style="--x:39.4%;--y:82.0%;--turn:81deg;--ink-strength:0.89"></i>
-    <i class="footprint info left" style="--x:47.4%;--y:84.2%;--turn:87deg;--ink-strength:0.81"></i>
-    <i class="footprint info right" style="--x:56.2%;--y:77.1%;--turn:90deg;--ink-strength:0.71"></i>
-    <i class="footprint info left" style="--x:63.6%;--y:79.8%;--turn:88deg;--ink-strength:0.72"></i>
-    <i class="footprint info right" style="--x:70.9%;--y:73.8%;--turn:82deg;--ink-strength:0.84"></i>
-    <i class="footprint info left" style="--x:79.6%;--y:77.9%;--turn:76deg;--ink-strength:0.89"></i>
-    <i class="footprint info right" style="--x:87.8%;--y:73.3%;--turn:74deg;--ink-strength:0.82"></i>
-    <i class="footprint warn left" style="--x:94.7%;--y:78.6%;--turn:76deg;--ink-strength:0.71"></i>
-    <i class="footprint error right" style="--x:13.0%;--y:72.0%;--turn:83deg;--ink-strength:0.85"></i>
-    <i class="footprint error left" style="--x:21.0%;--y:68.0%;--turn:78deg;--ink-strength:0.92"></i>
-    <i class="footprint error right" style="--x:28.0%;--y:69.0%;--turn:75deg;--ink-strength:0.95"></i>
-    <i class="footprint error left" style="--x:36.0%;--y:62.0%;--turn:60deg;--ink-strength:0.92"></i>
-    <i class="footprint error right" style="--x:42.0%;--y:55.0%;--turn:46deg;--ink-strength:0.84"></i>
-    <i class="footprint error left" style="--x:47.0%;--y:46.0%;--turn:48deg;--ink-strength:0.77"></i>
-    <i class="footprint error right" style="--x:54.0%;--y:42.0%;--turn:57deg;--ink-strength:0.75"></i>
-    <i class="footprint error left" style="--x:61.0%;--y:34.0%;--turn:61deg;--ink-strength:0.79"></i>
-    <i class="footprint error right" style="--x:69.0%;--y:29.0%;--turn:63deg;--ink-strength:0.86"></i>
-    <i class="footprint error left" style="--x:76.0%;--y:22.0%;--turn:67deg;--ink-strength:0.93"></i>
-    <i class="footprint error right" style="--x:84.0%;--y:20.0%;--turn:71deg;--ink-strength:0.95"></i>
-    <i class="footprint error left" style="--x:92.0%;--y:15.0%;--turn:73deg;--ink-strength:0.91"></i>
-  </div>
-  <figcaption>
-    <ul class="severity-key" aria-label="Log levels">
-      <li class="info">INFO</li><li class="warn">WARN</li><li class="error">ERROR</li>
-    </ul>
-    <a href="#engine" class="find-error"><span>14:07:02</span> checkout · payment timeout <span aria-hidden="true">↗</span></a>
-  </figcaption>
-</figure>
-</section>
-<div class="specs"><span>Storage <strong>Apache Parquet</strong></span><span>Query engine <strong>Apache DataFusion</strong></span><span>License <strong>Apache 2.0</strong></span></div>
+<section class="product-row" aria-labelledby="architecture" markdown>
+<div class="explanation" markdown>
 
-<section id="engine">
-<div class="ownership-heading">
-  <div>
-    <h2>Your data stays yours.</h2>
-    <p class="ownership-intro">Run Verdigris in your own environment and keep the Parquet files in your S3 bucket. You decide who can access the data and how long you retain it.</p>
-    <a href="ARCHITECTURE/">Architecture reference ↗</a>
-  </div>
+## From log line to SQL { #architecture }
+
+Send events over HTTP or OpenTelemetry. Verdigris batches them into compressed Parquet files in your bucket and records the time range of each file.
+
+Run a search or write SQL. Apache DataFusion reads the matching files in place.
+
+[Read the architecture guide :material-arrow-right:](design.md#architecture-at-a-glance){ .vdg-text-link }
 
 </div>
-<div class="engine">
-<div class="controls" role="group" aria-label="Choose an engine stage" hidden>
-  <button type="button" aria-controls="ingest-figure" aria-pressed="true" data-stage="ingest"><span>01</span> Ingest events</button>
-  <button type="button" aria-controls="store-figure" aria-pressed="false" data-stage="store"><span>02</span> Write Parquet to S3</button>
-  <button type="button" aria-controls="query-figure" aria-pressed="false" data-stage="query"><span>03</span> Query in place</button>
-</div>
-<div class="engine-figures">
-  <figure class="engine-figure" id="ingest-figure">
-    <div class="figure-canvas">
-      <div class="figure-label">Your deployment</div>
-      <div class="ingest-diagram">
-        <ul class="collector-stack" aria-label="Sample log sources">
-          <li><span class="event-dot"></span> API gateway</li>
-          <li><span class="event-dot event-dot--error"></span> Checkout</li>
-          <li><span class="event-dot event-dot--warn"></span> Worker</li>
-        </ul>
-        <div class="join-lines" aria-hidden="true"><i></i><i></i><i></i></div>
-        <div class="diagram-node ingest-node">
-          <img src="assets/logo.svg" width="38" height="38" alt="">
-          <strong>Verdigris ingest</strong>
-          <small>HTTP / OTLP</small>
-        </div>
-      </div>
-    </div>
-    <figcaption><strong>Collect in your environment.</strong> Your collectors send events to the Verdigris instance you run.</figcaption>
-  </figure>
-  <figure class="engine-figure" id="store-figure">
-    <div class="figure-canvas">
-      <div class="figure-label">Your deployment</div>
-      <div class="store-diagram">
-        <div class="diagram-node writer-node"><strong>Ingest writer</strong><small>Encode + commit</small></div>
-        <span class="diagram-arrow" aria-hidden="true">→</span>
-        <div class="diagram-node bucket-node">
-          <div class="bucket-title"><strong>Your S3 bucket</strong><small>s3://example-logs/</small></div>
-          <ul aria-label="Illustrative objects">
-            <li><i aria-hidden="true"></i><code>hot/checkout.parquet</code></li>
-            <li><i aria-hidden="true"></i><code>warm/gateway.parquet</code></li>
-            <li><i aria-hidden="true"></i><code>Manifest</code></li>
-          </ul>
-        </div>
-      </div>
-    </div>
-    <figcaption><strong>Keep the files in your bucket.</strong> Your S3 policies govern access and retention for Parquet and its manifest.</figcaption>
-  </figure>
-  <figure class="engine-figure" id="query-figure">
-    <div class="figure-canvas">
-      <div class="figure-label">Your deployment</div>
-      <ol class="query-route" aria-label="Query path">
-        <li>Your S3 bucket</li><li>Verdigris query</li><li>Your client</li>
-      </ol>
-      <div class="diagram-node result-node">
-        <pre><code>SELECT ts, message FROM logs
-WHERE level = 'ERROR'</code></pre>
-        <table aria-label="Example checkout results">
-          <thead><tr><th scope="col">Time (UTC)</th><th scope="col">Message</th></tr></thead>
-          <tbody><tr><td>14:07:02</td><td>payment timeout</td></tr><tr><td>14:07:05</td><td>payment expired</td></tr></tbody>
-        </table>
-      </div>
-    </div>
-    <figcaption><strong>Query files in place.</strong> Verdigris reads the selected Parquet files and sends the matching rows to your client.</figcaption>
-  </figure>
-</div>
+<div class="example-code" markdown>
+
+=== "SQL"
+
+    ```sql
+    SELECT service, count(*) AS errors
+    FROM logs
+    WHERE level = 'ERROR'
+    GROUP BY service
+    ORDER BY errors DESC
+    ```
+
+    Rank services by the number of errors.
+
+=== "Log search"
+
+    ```text
+    service:auth level:error | last 1h
+    ```
+
+    Inspect recent errors from the authentication service.
+
+=== "Scan estimate"
+
+    ```bash
+    curl http://localhost:8080/v1/query/estimate \
+      -H 'Content-Type: application/json' \
+      -d '{
+        "sql": "service:auth level:error | last 1h",
+        "tiers": ["hot", "warm"]
+      }'
+    ```
+
+    Preview the scan size and retrieval charge before running it.
+
 </div>
 </section>
-<section class="benchmarks" aria-labelledby="benchmark-title">
-  <div class="section-head">
-    <h2 id="benchmark-title">Ingest and storage, measured</h2>
-    <a href="https://github.com/explise/verdigris/blob/main/bench/compare/logs/README.md">Query benchmarks ↗</a>
+
+<section class="costs" id="cost" markdown>
+<div class="explanation" markdown>
+
+## See what a query will read
+
+Verdigris skips files outside your time window. Before a scan, it estimates retrieval charges and flags archived files that need a restore.
+
+[How estimates work :material-arrow-right:](cost.md#the-pre-query-cost-estimator){ .vdg-text-link }
+
+</div>
+<div class="calculator">
+<div class="pruning" hidden>
+  <div class="estimate-head"><strong>Query window</strong><span>One hour of logs</span></div>
+  <div class="window" role="group" aria-label="Example query window">
+    <button type="button" data-minutes="5" aria-pressed="true">5 min</button>
+    <button type="button" data-minutes="15" aria-pressed="false">15 min</button>
+    <button type="button" data-minutes="60" aria-pressed="false">1 hour</button>
   </div>
-  <p>Recorded on four CPUs with Verdigris and disk-backed MinIO. The ingest and storage figures come from separate tests on synthetic logs.</p>
-  <dl class="benchmark-metrics">
-    <div>
-      <dt>Ingest over 2 minutes</dt>
-      <dd>40,000 <span>rows/s</span></dd>
-      <p>All 4.8M rows acknowledged in the test window and recovered after restart. <a href="https://github.com/explise/verdigris/issues/21#issuecomment-7263286600">Run evidence ↗</a></p>
-    </div>
-    <div>
-      <dt>Ingest over 10 minutes</dt>
-      <dd>29,883 <span>rows/s</span></dd>
-      <p>Durably acknowledged in-window with compaction running. <a href="https://github.com/explise/verdigris/blob/main/bench/results/issue21/compaction-window/README.md">Run evidence ↗</a></p>
-    </div>
-    <div>
-      <dt>Bucket data for 20M logs</dt>
-      <dd>~368 <span>MB</span></dd>
-      <p>Total retained on disk ranged from 376 MB to 2.28 GB across three trials, including MinIO’s deletion backlog. <a href="https://github.com/explise/verdigris/blob/main/bench/results/issue63/matched-20m/README.md">Run evidence ↗</a></p>
-    </div>
-  </dl>
+  <div class="file-strip" aria-hidden="true"></div>
+  <output aria-live="polite"></output>
+</div>
+<div class="estimate" hidden>
+  <div class="estimate-head"><strong>Retrieval estimate</strong><span>Example</span></div>
+  <div class="tiers" role="group" aria-label="Storage class for the example">
+    <button type="button" data-rate="0" data-storage="S3 Standard" aria-pressed="false">Hot</button>
+    <button type="button" data-rate="0.03" data-storage="Glacier Instant Retrieval" aria-pressed="true">Warm</button>
+    <button type="button" data-rate="0.01" data-storage="Glacier Flexible · Standard restore (3–5 h)" aria-pressed="false">Cold</button>
+  </div>
+  <label for="scan-size">Size per file <output for="scan-size">100 GiB</output></label>
+  <input id="scan-size" type="range" min="1" max="1000" value="100">
+  <div class="estimate-total"><span>Glacier Instant Retrieval</span><output aria-live="polite">$3.00</output></div>
+  <small>Retrieval only. Storage, requests and compute are extra.</small>
+</div>
+</div>
 </section>
-<section class="start" id="quickstart">
-<div class="section-head"><h2>Start with local logs</h2><a href="getting-started/#evaluate-locally">Full quickstart ↗</a></div>
-<p>Run these from a clone of the repository. The local example uses filesystem storage.</p>
-<div class="terminal"><div>Start the server</div><pre><code>cargo run -p vdg --features serve -- serve --table logs</code></pre><div>In a second terminal, stream sample events</div><pre><code>cargo run -p vdg -- ingest --table logs --follow</code></pre></div>
-<p><a href="querying/">Read the querying guide ↗</a></p>
+
+<section class="start" markdown>
+<div markdown>
+
+## Run Verdigris
+
+Explore sample data on your laptop or connect your first log source.
+
+</div>
+<div class="start-links" markdown>
+
+- :material-console: [Quickstart](getting-started.md)
+- :material-transit-connection-variant: [Send your logs](sending-logs.md)
+- :material-kubernetes: [Deploy on EKS](install.md)
+
+</div>
 </section>
+
+<footer id="where-to-next" class="directory" aria-label="Documentation" markdown>
+<div class="signature" markdown>
+
+![Verdigris](assets/logo.svg) Verdigris
+
+[Alpha](design.md#status){ #status } · [Apache 2.0](https://github.com/explise/verdigris/blob/main/LICENSE)
+
+</div>
+<div markdown>
+
+### Guides
+
+- [Quickstart](getting-started.md)
+- [Benchmarks](benchmarks.md)
+- [Sending logs](sending-logs.md)
+- [Querying](querying.md)
+- [Cost and storage tiers](cost.md)
+
+</div>
+<div markdown>
+
+### Reference { #reference }
+
+- [HTTP API](API.md)
+- [Configuration](configuration.md)
+- [Installation](install.md)
+- [Frequently asked questions](faq.md)
+
+</div>
+<div markdown>
+
+### Engineering
+
+- [How Verdigris works](design.md){ #design-constraints }
+- [Architecture](ARCHITECTURE.md){ #architecture-at-a-glance }
+- [Engineering trade-offs](design.md#the-interesting-problems){ #the-interesting-problems }
+- [Deterministic simulation](dst-architecture.md)
+- [Contributing](contributing.md)
+
+</div>
+</footer>

@@ -1,19 +1,60 @@
 # Quickstart
 
-Verdigris runs **inside your own EKS cluster** and writes to **your own S3 bucket**; no
-data leaves your AWS account. This page takes you from nothing to logs landing in S3 and
-queried in place, in three steps:
+Try the console with sample logs, run the SQL engine on your machine, or [deploy to EKS](#1-install-into-your-cluster). Both local options work without an AWS account.
 
-1. **Install** the chart into your cluster (pointed at your bucket).
-2. **Point your log pipeline** at it (Vector / Fluent Bit / OTLP — no app changes).
-3. **Query** in place — SQL or the search DSL, in the UI or over HTTP.
+## Evaluate locally
 
-!!! note "What you need"
-    An EKS cluster, an S3 bucket you own, and an IRSA role that can read/write that bucket —
-    so **no static keys** live in the cluster. The container image + Helm chart are the only
-    artifacts. Just want to kick the tires without AWS? Jump to [Evaluate locally](#evaluate-locally).
+Start in a fresh checkout of the [Verdigris repository](https://github.com/explise/verdigris). Run the commands from the repository root.
 
-## 1. Install into your cluster
+=== "Console demo"
+
+    With Node.js 20 and npm installed, start the web app.
+
+    ```bash
+    npm --prefix web ci
+    npm --prefix web run dev
+    ```
+
+    Open the local URL printed by Vite. Look for **Demo data** in the navigation. The explorer uses sample events and simulated costs.
+
+=== "Local SQL engine"
+
+    You'll need Node.js 20, npm and a Rust toolchain. The first build compiles DataFusion and needs additional disk space. With the default configuration, Verdigris writes Parquet files under `./data`.
+
+    ```bash
+    npm --prefix web ci
+    npm --prefix web run build
+    cargo run -p vdg --features serve -- ingest --table logs --generate 2000
+    cargo run -p vdg --features serve -- serve --table logs --frontend web/dist
+    ```
+
+    Open [the local console](http://localhost:8080). The ingest command generates one batch. Use Ctrl+C to stop the server.
+
+=== "Helm"
+
+    To evaluate the chart on a Kubernetes cluster, [build the image](install.md#build-push-the-image) and set the registry name. This deployment uses a single pod and a local volume.
+
+    ```bash
+    helm install vdg deploy/helm/verdigris \
+      --set image.repository=<registry>/verdigris --set image.tag=0.0.1
+    kubectl port-forward svc/vdg-verdigris 8080:8080
+    ```
+
+    Open [the local console](http://localhost:8080) to inspect the seeded logs.
+
+### Investigate the sample logs
+
+1. In **Logs**, choose **Examples → Errors** and run the query.
+2. Open a message to inspect its attributes, trace ID and raw event.
+3. Choose **Examples → Errors by service** to see the counts in a SQL results table.
+
+The console demo supports the built-in SQL example. Use the local SQL engine for custom queries.
+
+## Deploy to EKS
+
+You’ll need an EKS cluster, an S3 bucket, a container image and an IAM role for the service account. See the [installation guide](install.md) for the exact permissions.
+
+### 1. Install into your cluster
 
 Point the chart at your bucket and attach an IRSA role:
 
@@ -31,7 +72,7 @@ The chart splits a single-writer **ingest** tier from a freely-scaled **query** 
 an `s3` install — auto-applies the S3 lifecycle policy that ages logs hot → warm → cold. See
 [Install on EKS](install.md) for IAM, MinIO, and every value you can set.
 
-## 2. Point your log pipeline at it
+### 2. Point your log pipeline at it
 
 Verdigris ingests what your apps already emit — you don't change how they log. Turn on the
 bundled Vector DaemonSet that tails every pod's stdout/stderr:
@@ -44,7 +85,7 @@ Already running Vector, Fluent Bit, or an OpenTelemetry Collector? Just add Verd
 sink — `POST /v1/ingest` for NDJSON, `POST /v1/otlp/logs` for native OTLP. See
 [Sending logs](sending-logs.md).
 
-## 3. Query in place
+### 3. Query in place
 
 Reach the UI/API through your ingress (or a quick port-forward):
 
@@ -69,36 +110,10 @@ GROUP BY level, service
 ORDER BY 3 DESC
 ```
 
-Both read Parquet **in place** from your bucket — no rehydration, no data leaving your account.
+Both read Parquet **in place** from your bucket. Restore archived objects before querying them.
 Records are routed by severity to hot/warm/cold prefixes at write time, and queries scan only
 the files the manifest lists. See [Querying](querying.md) for the full surface and
 [Cost & tiering](cost.md) for how the cold-scan estimator keeps queries cheap.
-
-## Evaluate locally
-
-Want to see it work before touching a cluster? The same image runs a zero-config local demo —
-a filesystem backend seeded with synthetic logs, no AWS:
-
-```bash
-helm install vdg deploy/helm/verdigris \
-  --set image.repository=<registry>/verdigris --set image.tag=0.0.1
-kubectl port-forward svc/vdg-verdigris 8080:8080   # http://localhost:8080
-```
-
-Or run the binary straight from a checkout (needs a Rust toolchain; the first `serve` build
-pulls in DataFusion, ~1.5 min):
-
-```bash
-cargo run -p vdg --features serve -- serve --table logs      # server + UI on :8080
-cargo run -p vdg -- ingest --table logs --follow             # stream synthetic logs
-```
-
-To use the current Logs explorer from a checkout, run `npm --prefix web ci`
-and `npm --prefix web run build`, then start the server with
-`cargo run -p vdg --features serve -- serve --table logs --frontend web/dist`.
-Open [localhost:8080](http://localhost:8080) after starting the sample ingest.
-
-For an S3 deployment, follow the cluster setup above.
 
 ## Where to next
 

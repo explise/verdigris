@@ -18,10 +18,9 @@ either and auto-detects which. See [Querying](querying.md).
 
 ## What is "query in place" / "no rehydration"?
 
-Queries read the Parquet files straight out of S3 — there is no "pull cold logs back into an
-expensive index before you can search them" step. Cold logs are always live. You pay compute
-only when you actually run a query, plus the underlying S3/Glacier retrieval cost for whatever
-bytes the scan touches.
+Verdigris reads Parquet directly from S3 without rebuilding a search index. Objects in
+Glacier Flexible Retrieval still require a restore before you can read them. Check the
+[scan estimate](cost.md#the-pre-query-cost-estimator) for retrieval costs and restore time.
 
 ## How is this different from a hosted log service?
 

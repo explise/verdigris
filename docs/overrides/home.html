@@ -1,0 +1,46 @@
+{% extends "main.html" %}
+{% block extrahead %}
+  {{ super() }}
+  <link rel="stylesheet" href="{{ 'stylesheets/home.css' | url }}">
+{% endblock %}
+{% block content %}
+<div class="vdg-home">
+  <section class="hero" aria-labelledby="verdigris">
+    <div class="hero-copy">
+      <h1 id="verdigris">Log analytics for<br>your S3 bucket.</h1>
+      <p>Verdigris is an open-source log engine. Store logs as Parquet, query them with SQL and estimate retrieval costs before you scan.</p>
+      <div class="hero-actions">
+        <a href="{{ 'getting-started/' | url }}" class="primary">Get started <span class="md-icon">{% include ".icons/material/arrow-right.svg" %}</span></a>
+        <a href="{{ config.repo_url }}"><span class="md-icon">{% include ".icons/material/github.svg" %}</span>View on GitHub</a>
+      </div>
+    </div>
+    {% include "partials/volume.svg" %}
+  </section>
+  <section class="run" id="benchmarks" aria-labelledby="trace-title">
+    <div class="run-intro">
+      <h2 id="trace-title">20 million logs</h2>
+      <p>100 warm trace lookups on MinIO</p>
+      <a href="{{ 'benchmarks/' | url }}">See benchmarks <span class="md-icon">{% include ".icons/material/arrow-top-right.svg" %}</span></a>
+    </div>
+    <dl>
+      <div><dt>Median</dt><dd>16.63<span> ms</span></dd></div>
+      <div><dt>p95</dt><dd>26.79<span> ms</span></dd></div>
+    </dl>
+    <div class="series">
+      <div class="plot" aria-hidden="true">
+        {% for time in page.meta.trace_ms -%}
+        <i style="--ms:{{ time }}"{{ ' class=tail' if time >= 26.79 else '' }}></i>
+        {% endfor %}
+      </div>
+      <input hidden type="range" min="1" max="{{ page.meta.trace_ms | length }}" value="1" aria-label="Inspect trace lookup latency by request">
+      <span class="reading" aria-hidden="true"></span>
+      <div class="scale"><span>Request 1</span><span>{{ page.meta.trace_ms | length }}</span></div>
+    </div>
+  </section>
+  {{ page.content }}
+</div>
+{% endblock %}
+{% block scripts %}
+  {{ super() }}
+  <script type="module" src="{{ 'javascripts/flow.js' | url }}"></script>
+{% endblock %}

@@ -41,8 +41,10 @@ theme:
       toggle:
         icon: material/weather-sunny
         name: Switch to light mode
-  font: false # Keep the field guide typography local.
+  font: false # Geist and Geist Mono are served locally.
   features:
+    - navigation.tabs
+    - navigation.tabs.sticky
     - navigation.top
     - navigation.tracking
     - navigation.footer
@@ -73,6 +75,8 @@ markdown_extensions:
   - pymdownx.highlight:
       anchor_linenums: true
   - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
   - pymdownx.details
   - pymdownx.inlinehilite
   - pymdownx.snippets
@@ -84,19 +88,20 @@ validation:
     unrecognized_links: ignore
 
 nav:
-  - Overview: index.md
-  - Get started:
+  - Home: index.md
+  - Guides:
       - Quickstart: getting-started.md
       - Install on EKS: install.md
-  - Operate:
-      - Send logs: sending-logs.md
-      - Query logs: querying.md
+      - Sending logs: sending-logs.md
+      - Querying: querying.md
       - Cost & tiering: cost.md
       - FAQ: faq.md
   - Reference:
       - HTTP API: API.md
       - Configuration: configuration.md
-  - Engineering:
+  - Internals:
+      - How Verdigris works: design.md
+      - Query benchmarks: benchmarks.md
       - Architecture: ARCHITECTURE.md
       - Testing (DST): dst-architecture.md
       - Ingest load test & calibration: load-test.md
