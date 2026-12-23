@@ -16,7 +16,7 @@ There are **two frontends** in this repo, on purpose:
 | **What** | Original design prototype | Production rebuild |
 | **Stack** | Vanilla JS + CSS + inline SVG, no build | Vite + SolidJS + TS + uPlot, Arrow-ready |
 | **Runs** | Open `index.html` (or served by `vdg` at `:8080`) | `npm run dev` → `:5173`; `npm run build` → `dist/` |
-| **Data** | Wired to the **live backend** (`USE_MOCKS=false` in `api.js`) | **Mock mode** (`useMocks:true`); live swap is one flag |
+| **Data** | Wired to the **live backend** (`USE_MOCKS=false` in `api.js`) | Live when served by `vdg`; demo data in standalone development |
 | **Purpose** | Fast iteration, visual + contract reference | The scale architecture we ship: virtualization, canvas charts, multi-tenant, on-prem |
 
 The prototype is the reference; `web/` is where the real product goes. Both render the same 8 pages and share the same design language and data contract.
@@ -61,10 +61,10 @@ The prototype is the reference; `web/` is where the real product goes. Both rend
 1. ~~**Point `web/` at the live backend.**~~ **DONE (2026-07-04).** `vdg serve` emits `/config.json` with `useMocks:false`; `web/dist` is served by the binary (built into the image). Every page verified against live `vdg`.
 2. ~~**Wire `web/` transport to the real tenancy paths.**~~ **DONE.** `transport.ts` maps to flat `/v1/...` in `onprem`/`airgap` mode; the cloud multi-org path is retained for later.
 3. ~~**Real Arrow round-trip.**~~ **DONE (2026-07-04).** `/v1/query` content-negotiates Arrow IPC (rows as a columnar body; stats/histogram in `x-verdigris-*` headers); `queryTable` in `transport.ts` decodes it (lazy `apache-arrow`) and `api.ts` normalizes `ts`. Verified by decoding real backend bytes with the shipped `apache-arrow`. Backend casts `Utf8View`→`Utf8` so any Arrow decoder can read the wire. Feeding Arrow columns straight into uPlot (vs materialized arrays) remains a later optimization.
-4. ~~**`web/` interactivity parity with the prototype.**~~ **DONE.** Run button (and Enter) re-executes the query via a `submitted` signal; the cold gate's "Restore & run" also executes.
+4. ~~**`web/` interactivity parity with the prototype.**~~ **DONE.** Run button (and Enter) re-executes the query via a `submitted` signal; the cold gate’s "Run cold query" also executes.
 5. **uPlot over Arrow columns** — feed `x[]`/`y[]` straight from Arrow columns instead of materialized arrays (the real scale win).
 7. **DuckDB-Wasm (phase 2)** — `duckdbWasm` feature flag exists; wire client-side re-aggregation/zoom over Arrow result sets (Grafana-beating interaction, on-brand with the engine).
-8. **Code-split `apache-arrow`** — it dominates the 100 KB gzip bundle; lazy-load it on the Logs route.
+8. ~~**Code-split `apache-arrow`.**~~ **DONE.** The query transport loads the decoder on demand when it receives Arrow IPC.
 
 ### Frontend — `frontend/` prototype
 9. **Offline fallback.** With `USE_MOCKS=false`, opening `index.html` standalone shows fetch errors on every page but Live tail. *Partial:* setting `window.VDG_FORCE_MOCKS = true` before `api.js` loads now forces mock mode without editing files (manual opt-in). An *automatic* "fall back to mocks if no backend responds" path remains an open decision (see below).
@@ -77,8 +77,8 @@ The prototype is the reference; `web/` is where the real product goes. Both rend
 
 ### Depends on backend (tracked as GitHub issues)
 14. ~~**`/v1/tail` streaming (SSE/WebSocket)**~~ **DONE (2026-07-04).** Backend serves `GET /v1/tail` as SSE; `web/` Live Tail consumes it via `EventSource` (falls back to the mock ticker in mock mode). Note: `EventSource` can't send an `Authorization` header — front a token via query param / ingress auth when `[auth]` is on.
-15. **`scanGB` time-range pruning** in the cost estimator (backend note: still tier-total, doesn't prune by the query's time window).
-16. **`expensiveQueries`** populated once query-history tracking exists; **`p99`** is modeled until logs carry a latency field.
+15. ~~**`scanGB` time-range pruning.**~~ **DONE.** The Logs explorer sends the draft SQL or log-search expression and selected tiers to `/v1/query/estimate`. The backend shares file selection between estimate and execution.
+16. The Cost page shows recent queries and dated estimates. The dashboard reports HTTP p99 across all handlers since process start. Log-event p99 is demo-only.
 17. **`attrs` as an object** instead of `attrs_json` string (currently parsed client-side).
 
 ---

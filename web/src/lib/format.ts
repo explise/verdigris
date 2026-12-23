@@ -1,5 +1,10 @@
-export const fmtBytes = (gb: number) =>
-  gb < 1 ? `${Math.round(gb * 1000)} MB` : gb >= 1000 ? `${(gb / 1000).toFixed(1)} TB` : `${gb % 1 === 0 ? gb : gb.toFixed(1)} GB`;
+/** Storage and scan sizes use binary units in the server cost model. */
+export function fmtBytes(gib: number) {
+  if (!gib) return "0 B";
+  const power = Math.max(0, Math.min(5, Math.floor(Math.log2(gib) / 10) + 3));
+  const size = gib * 1024 ** (3 - power);
+  return `${size.toLocaleString(undefined, { maximumFractionDigits: 1 })} ${["B", "KiB", "MiB", "GiB", "TiB", "PiB"][power]}`;
+}
 
 export const usd = (n: number) => "$" + n.toFixed(2);
 

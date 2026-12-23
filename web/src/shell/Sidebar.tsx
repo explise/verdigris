@@ -1,90 +1,152 @@
-import { For, Show } from "solid-js";
-import { A, useParams, useLocation } from "@solidjs/router";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
+import { A, useLocation, useNavigate, useParams } from "@solidjs/router";
 import { useConfig } from "@/store";
+import { Icon } from "@/ui/Icon";
 import { Switcher } from "./Switcher";
 
-const ICON: Record<string, string> = {
-  logs: "M4 6h16M4 12h16M4 18h11",
-  tail: "",
-  dashboards: "",
-  alerts: "M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.7 21a2 2 0 0 1-3.4 0",
-  storage: "",
-  cost: "",
-  pipelines: "M3 7h6l2 3h10M3 7v10h18v-7",
-  settings: "",
-};
-
-// inline svgs that need more than one path
-function NavIcon(props: { id: string }) {
-  const s = { fill: "none", stroke: "currentColor", "stroke-width": "1.8", "stroke-linecap": "round" as const, "stroke-linejoin": "round" as const };
-  switch (props.id) {
-    case "tail": return <svg viewBox="0 0 24 24" {...s}><circle cx="12" cy="12" r="3" /><path d="M5 12a7 7 0 0 1 14 0M2.5 12a9.5 9.5 0 0 1 19 0" /></svg>;
-    case "dashboards": return <svg viewBox="0 0 24 24" {...s}><rect x="3" y="3" width="7" height="9" rx="1" /><rect x="14" y="3" width="7" height="5" rx="1" /><rect x="14" y="12" width="7" height="9" rx="1" /><rect x="3" y="16" width="7" height="5" rx="1" /></svg>;
-    case "storage": return <svg viewBox="0 0 24 24" {...s}><ellipse cx="12" cy="5" rx="8" ry="3" /><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6" /></svg>;
-    case "cost": return <svg viewBox="0 0 24 24" {...s}><circle cx="12" cy="12" r="9" /><path d="M12 7v10M9.5 9.2c0-1.1 1.1-1.8 2.5-1.8s2.5.7 2.5 1.8-1 1.5-2.5 1.8-2.5.9-2.5 1.9 1.1 1.8 2.5 1.8 2.5-.7 2.5-1.8" /></svg>;
-    case "settings": return <svg viewBox="0 0 24 24" {...s}><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-2.7 1.1V21a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-2.7-1.1l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0-1.1-2.7H3a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.1-2.7l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 2.7-1.1V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 2.7 1.1l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0 1.5 1z" /></svg>;
-    default: return <svg viewBox="0 0 24 24" {...s}><path d={ICON[props.id]} /></svg>;
-  }
-}
-
 const NAV = [
-  { group: "Explore", items: [
-    { id: "logs", label: "Logs" }, { id: "tail", label: "Live tail", live: true },
-    { id: "dashboards", label: "Dashboards" }, { id: "alerts", label: "Alerts", count: 2 },
+  { group: "Observe", items: [
+    ["logs", "Logs"], ["tail", "Live tail"], ["dashboards", "Dashboards"], ["alerts", "Alerts"],
   ] },
-  { group: "Operate", items: [
-    { id: "storage", label: "Storage tiers" }, { id: "cost", label: "Cost", live: true },
-    { id: "pipelines", label: "Pipelines" }, { id: "settings", label: "Settings" },
+  { group: "Manage", items: [
+    ["pipelines", "Pipelines"], ["storage", "Storage tiers"], ["cost", "Cost"], ["settings", "Settings"],
   ] },
-];
+] as const;
+
+const pages = NAV.flatMap(section => [...section.items]);
+
+function PageFinder(props: { base: string }) {
+  const navigate = useNavigate();
+  const [term, setTerm] = createSignal("");
+  const [active, setActive] = createSignal(0);
+  const matches = createMemo(() => pages.filter(([, name]) => name.toLowerCase().includes(term().trim().toLowerCase())));
+  const shortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K";
+  let dialog!: HTMLDialogElement;
+  let search!: HTMLInputElement;
+  function open() {
+    setTerm("");
+    setActive(0);
+    dialog.showModal();
+    search.focus();
+  }
+  function go(id: string) {
+    dialog.close();
+    navigate(`${props.base}/${id}`);
+  }
+  function onKey(event: KeyboardEvent) {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k" && !document.querySelector("dialog[open], .token-gate")) {
+      event.preventDefault();
+      open();
+    }
+  }
+  document.addEventListener("keydown", onKey);
+  onCleanup(() => document.removeEventListener("keydown", onKey));
+  return <>
+    <button class="jump" onClick={open} aria-label="Go to page" aria-keyshortcuts="Control+k Meta+k">
+      <Icon name="search"/><span>Go to page</span><kbd>{shortcut}</kbd>
+    </button>
+    <dialog ref={dialog} class="finder" aria-label="Go to page" onClick={e => { if (e.target === dialog) dialog.close(); }}>
+      <div class="finder-input">
+        <Icon name="search" size={18}/>
+        <input ref={search} aria-label="Find a page" placeholder="Find a page" autocomplete="off" value={term()}
+          role="combobox" aria-expanded="true" aria-controls="page-list" aria-autocomplete="list"
+          aria-activedescendant={matches().length ? "page-" + active() : undefined}
+          onInput={e => { setTerm(e.currentTarget.value); setActive(0); }}
+          onKeyDown={e => {
+            const list = matches();
+            if (!list.length) return;
+            if (e.key === "Enter") go(list[active()][0]);
+            if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+              e.preventDefault();
+              setActive((active() + list.length + (e.key === "ArrowDown" ? 1 : -1)) % list.length);
+              dialog.querySelector("#page-" + active())?.scrollIntoView({ block: "nearest" });
+            }
+          }}/>
+        <button class="icon-btn" aria-label="Close page finder" onClick={() => dialog.close()}><Icon name="close"/></button>
+      </div>
+      <div id="page-list" role="listbox" aria-label="Pages">
+        <For each={matches()} fallback={<p class="empty">No matching pages</p>}>{([id, name], index) =>
+          <button id={"page-" + index()} role="option" aria-selected={active() === index()} tabindex="-1"
+            onMouseEnter={() => setActive(index())} onClick={() => go(id)}>
+            <Icon name={id}/>{name}
+          </button>}
+        </For>
+      </div>
+    </dialog>
+  </>;
+}
 
 export function Sidebar() {
   const config = useConfig();
   const params = useParams();
   const loc = useLocation();
   const base = () => `/${params.org}/${params.env}`;
-  const active = (id: string) => loc.pathname.endsWith(`/${id}`);
-  const env = () => config.environments.find((e) => e.id === params.env) ?? config.environments[0];
-
-  return (
-    <aside class="sidebar">
-      <div class="brand">
-        <div class="logo" aria-hidden="true">
-          <svg viewBox="0 0 48 48" fill="none">
-            <rect x="5" y="7" width="30" height="6" rx="3" fill="var(--brand-copper)" />
-            <rect x="38" y="6.5" width="5.5" height="7" rx="1.5" fill="var(--brand-copper)" />
-            <rect x="5" y="17" width="20" height="6" rx="3" fill="var(--brand-verd-1)" />
-            <rect x="5" y="27" width="28" height="6" rx="3" fill="var(--brand-verd-2)" />
-            <rect x="5" y="37" width="15" height="6" rx="3" fill="var(--brand-verd-3)" />
-          </svg>
-        </div>
-        <div>
-          <div class="name"><span class="wm-a">verdi</span><span class="wm-b">gris</span></div>
-          <Switcher />
-        </div>
+  const env = () => config.environments.find(e => e.id === params.env) ?? config.environments[0];
+  const [dark, setDark] = createSignal(document.documentElement.dataset.theme === "dark");
+  const [collapsed, setCollapsed] = createSignal(localStorage.getItem("vdg-rail") === "compact");
+  let drawer!: HTMLDialogElement;
+  const mobile = matchMedia("(max-width: 800px)");
+  const resize = () => { if (!mobile.matches) drawer.close(); };
+  mobile.addEventListener("change", resize);
+  onCleanup(() => mobile.removeEventListener("change", resize));
+  createEffect(() => {
+    document.documentElement.dataset.theme = dark() ? "dark" : "light";
+  });
+  createEffect(() => {
+    const id = loc.pathname.split("/")[3];
+    const title = pages.find(item => item[0] === id)?.[1];
+    document.title = title ? title + " · Verdigris" : "Verdigris";
+    drawer.close();
+    document.querySelector("main")?.scrollTo(0, 0);
+  });
+  const brand = <A class="brand" href={base() + "/logs"}><img class="logo" src="/logo.svg" alt=""/>Verdigris</A>;
+  const menu = () => <>
+    <nav aria-label="Main navigation">
+      <For each={NAV}>{section => <>
+        <div class="nav-label">{section.group}</div>
+        <For each={section.items}>{([id, label]) =>
+          <A href={base() + "/" + id} class="nav-item" aria-label={label} title={label} onClick={() => drawer.close()} end>
+            <Icon name={id} size={18}/><span>{label}</span>
+          </A>}
+        </For>
+      </>}</For>
+    </nav>
+    <A class="deployment" href={base() + "/storage"} title={env()?.bucket} aria-label="View storage for this deployment" onClick={() => drawer.close()}>
+      <Icon name="cloud" size={18}/>
+      <div>{config.mode === "onprem" ? "On-prem" : config.mode === "airgap" ? "Air-gapped" : "Cloud"} storage
+        <span>{env()?.bucket}</span>
       </div>
-
-      <nav class="nav">
-        <For each={NAV}>{(g) => <>
-          <div class="nav-label">{g.group}</div>
-          <For each={g.items}>{(it) => (
-            <A href={`${base()}/${it.id}`} class={`nav-item ${active(it.id) ? "active" : ""}`}>
-              <NavIcon id={it.id} />
-              <span>{it.label}</span>
-              <Show when={(it as any).live}><span class="pill-badge"><span class="dot" />live</span></Show>
-              <Show when={(it as any).count}><span class="count-badge">{(it as any).count}</span></Show>
-            </A>
-          )}</For>
-        </>}</For>
-      </nav>
-
-      <div class="sidebar-foot">
-        <div class="row" style={{ "justify-content": "space-between", "margin-bottom": "8px" }}>
-          <span class="deploy-chip">{config.mode}</span>
-        </div>
-        <div class="bucket"><span class="dot" />{env()?.bucket}</div>
-        <div class="bucket-sub">data never leaves your account</div>
+    </A>
+  </>;
+  return <>
+    <header class="masthead">
+      <button class="icon-btn mobile-toggle" aria-label="Open navigation" onClick={() => drawer.showModal()}>
+        <Icon name="panel" size={19}/>
+      </button>
+      <div class="identity">
+        {brand}
+        <button class="icon-btn rail-toggle" aria-label={collapsed() ? "Expand navigation" : "Collapse navigation"}
+          aria-expanded={!collapsed()} onClick={() => {
+            setCollapsed(!collapsed());
+            localStorage.setItem("vdg-rail", collapsed() ? "compact" : "full");
+          }}><Icon name="panel" size={17}/></button>
       </div>
-    </aside>
-  );
+      <Switcher/>
+      <Show when={config.useMocks}><span class="demo-label">Demo data</span></Show>
+      <PageFinder base={base()}/>
+      <button class="icon-btn" aria-label={dark() ? "Light mode" : "Dark mode"} title={dark() ? "Light mode" : "Dark mode"} onClick={() => {
+        setDark(!dark());
+        localStorage.setItem("vdg-theme", dark() ? "dark" : "light");
+      }}><Icon name={dark() ? "sun" : "moon"} size={18}/></button>
+    </header>
+    <aside class="sidebar" classList={{compact: collapsed()}}>{menu()}</aside>
+    <dialog class="drawer" ref={drawer} aria-label="Navigation" onClick={e => { if (e.target === drawer) drawer.close(); }}>
+      <div class="sidebar">
+        <div class="brand"><img class="logo" src="/logo.svg" alt=""/>Verdigris
+          <button class="icon-btn" aria-label="Close navigation" onClick={() => drawer.close()}><Icon name="close"/></button>
+        </div>
+        {menu()}
+      </div>
+    </dialog>
+  </>;
 }

@@ -21,8 +21,9 @@ function Layout(props: RouteSectionProps) {
   return (
     <AppProvider>
       <div class="app">
+        <a href="#view" class="skip">Skip to content</a>
         <Sidebar />
-        <main class="main" id="view">{props.children}</main>
+        <main class="main" id="view" tabindex="-1">{props.children}</main>
       </div>
       <TokenGate />
     </AppProvider>

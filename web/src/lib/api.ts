@@ -35,10 +35,14 @@ function normalizeTs(ts: unknown): string {
   return String(ts ?? "");
 }
 
+export function isSqlTable(sql: string) {
+  return /^(select|with)\b/i.test(sql.trim());
+}
+
 export interface Api {
-  queryLogs(opts: { sql: string; service?: string; tiers: TierId[] }): Promise<QueryResult>;
   queryActivity(opts: { sql: string; tiers: TierId[] }): Promise<ActivityResult>;
-  estimate(tiers: TierId[]): Promise<EstimateResult>;
+  queryLogs(opts: { sql: string; service?: string; tiers: TierId[] }): Promise<QueryResult>;
+  estimate({ sql, tiers }: { sql: string; tiers: TierId[] }): Promise<EstimateResult>;
   tail(onMsg: (e: LogRow) => void, every?: number): { stop(): void };
   metrics(): Promise<Metrics>;
   alerts(): Promise<Alert[]>;
@@ -51,36 +55,34 @@ export interface Api {
 }
 
 export function createApi(scope: Scope): Api {
+  const workspace = JSON.stringify(scope);
   const live = !getConfig().useMocks;
 
   return {
     async queryLogs({ sql, service, tiers }) {
-      if (!live) return mock.queryLogs(service);
-      // One /v1/query round-trip returns { rows, stats, histogram } across either
-      // wire — Arrow (columnar rows + stats/histogram in headers) or a JSON
-      // envelope; the transport negotiates and normalizes that. Adapt rows here:
-      // parse attrs_json → attrs, and normalize ts (Arrow: epoch ms; JSON: ISO).
-      const { rows: raw, stats, wire } = await queryTable<LogRow & { attrs_json?: string }>(
+      if (!live) return mock.queryLogs(sql, service);
+      // The chart has its own request so it never delays the first rows.
+      const table = isSqlTable(sql);
+      const { rows: raw, stats, wire } = await queryTable<LogRow & Record<string, unknown> & { attrs_json?: string }>(
         "/query", scope, { sql, tiers, histogram: false },
       );
+      const queryStats = { ...(stats as Omit<QueryStats, "wire">), wire };
+      if (table) return { kind: "table", rows: raw, stats: queryStats, histogram: [] };
       const rows: LogRow[] = raw.map((r) => ({
         ...r,
         ts: normalizeTs(r.ts),
         attrs: r.attrs ?? parseAttrs(r.attrs_json),
       }));
       return {
-        rows,
-        stats: { ...(stats as Omit<QueryStats, "wire">), wire },
+        kind: "events", rows, stats: queryStats,
         histogram: [],
       };
     },
     queryActivity({ sql, tiers }) {
-      return live
-        ? json<ActivityResult>("/query/activity", scope, { sql, tiers })
-        : mock.queryActivity();
+      return live ? json<ActivityResult>("/query/activity", scope, { sql, tiers }) : mock.queryActivity();
     },
-    estimate(tiers) {
-      return live ? json<EstimateResult>("/query/estimate", scope, { tiers }) : mock.estimate(tiers);
+    estimate({ sql, tiers }) {
+      return live ? json<EstimateResult>("/query/estimate", scope, { sql, tiers }) : mock.estimate(tiers);
     },
     tail(onMsg, every) {
       // Mock mode: the in-memory ticker. Live mode: a real SSE stream from
@@ -101,9 +103,9 @@ export function createApi(scope: Scope): Api {
       return { stop() { es.close(); } };
     },
     metrics() { return live ? json<Metrics>("/metrics", scope) : mock.metrics(); },
-    alerts() { return live ? json<Alert[]>("/alerts", scope) : mock.alerts(); },
-    createAlert(body) { return live ? send<{ id: string }>("POST", "/alerts", scope, body) : mock.createAlert(body); },
-    deleteAlert(id) { return live ? send<{ removed: boolean }>("DELETE", `/alerts/${encodeURIComponent(id)}`, scope) : mock.deleteAlert(id); },
+    alerts() { return live ? json<Alert[]>("/alerts", scope) : mock.alerts(workspace); },
+    createAlert(body) { return live ? send<{ id: string }>("POST", "/alerts", scope, body) : mock.createAlert(body, workspace); },
+    deleteAlert(id) { return live ? send<{ removed: boolean }>("DELETE", `/alerts/${encodeURIComponent(id)}`, scope) : mock.deleteAlert(id, workspace); },
     storage() { return live ? json<Storage>("/storage/tiers", scope) : mock.storage(); },
     cost(days = 30) { return live ? json<Cost>(`/cost?days=${days}`, scope) : mock.cost(days); },
     pipelines() { return live ? json<Pipelines>("/pipelines", scope) : mock.pipelines(); },

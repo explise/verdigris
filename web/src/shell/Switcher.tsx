@@ -1,9 +1,7 @@
-/* Org + Environment switcher. Both live in the URL (/:org/:env/...), so this
-   is the entry point for multi-tenant / org-wide navigation. On-prem configs
-   ship a single org; cloud configs ship many. */
-import { createSignal, For, Show, onCleanup } from "solid-js";
-import { useNavigate, useParams, useLocation } from "@solidjs/router";
+import { For, Show, createSignal, onCleanup } from "solid-js";
+import { useLocation, useNavigate, useParams } from "@solidjs/router";
 import { useConfig } from "@/store";
+import { Icon } from "@/ui/Icon";
 
 export function Switcher() {
   const config = useConfig();
@@ -11,42 +9,39 @@ export function Switcher() {
   const loc = useLocation();
   const nav = useNavigate();
   const [open, setOpen] = createSignal(false);
-
-  const page = () => loc.pathname.split("/")[3] ?? "logs";
-  const curOrg = () => config.orgs.find((o) => o.id === params.org) ?? config.orgs[0];
-  const curEnv = () => config.environments.find((e) => e.id === params.env) ?? config.environments[0];
-
-  const goOrg = (id: string) => { nav(`/${id}/${params.env}/${page()}`); setOpen(false); };
-  const goEnv = (id: string) => { nav(`/${params.org}/${id}/${page()}`); setOpen(false); };
-
-  const onDoc = (e: MouseEvent) => { if (!(e.target as HTMLElement).closest(".switcher")) setOpen(false); };
-  document.addEventListener("click", onDoc);
-  onCleanup(() => document.removeEventListener("click", onDoc));
-
+  const org = () => config.orgs.find(o => o.id === params.org) ?? config.orgs[0];
+  const env = () => config.environments.find(e => e.id === params.env) ?? config.environments[0];
+  let trigger!: HTMLButtonElement;
+  const close = () => { setOpen(false); trigger.focus(); };
+  const go = (orgId: string, envId: string) => {
+    close();
+    nav(`/${orgId}/${envId}/${loc.pathname.split("/")[3] ?? "logs"}`);
+  };
+  const outside = (event: MouseEvent) => {
+    if (!(event.target as Element).closest(".switcher")) setOpen(false);
+  };
+  document.addEventListener("click", outside);
+  onCleanup(() => document.removeEventListener("click", outside));
   return (
-    <div class={`switcher ${open() ? "open" : ""}`}>
-      <button class="env" onClick={(e) => { e.stopPropagation(); setOpen(!open()); }}>
-        {curEnv()?.label} <span class="caret">▾</span>
+    <div class="switcher" onKeyDown={e => { if (open() && e.key === "Escape") { e.stopPropagation(); close(); } }}
+      onFocusOut={e => { if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget as Node)) setOpen(false); }}>
+      <button class="workspace" ref={trigger} aria-expanded={open()} onClick={() => setOpen(!open())}>
+        <Icon name="layers" size={19} />
+        <span><b>{org()?.name}</b><small>{env()?.label}</small></span>
+        <Icon name="down" />
       </button>
-      <Show when={config.orgs.length > 1}><div class="org">{curOrg()?.name}</div></Show>
       <Show when={open()}>
-        <div class="switch-menu" onClick={(e) => e.stopPropagation()}>
+        <div class="switch-menu">
           <Show when={config.orgs.length > 1}>
-            <div class="em-label">Organization</div>
-            <For each={config.orgs}>{(o) => (
-              <div class={`switch-item ${o.id === curOrg()?.id ? "sel" : ""}`} onClick={() => goOrg(o.id)}>
-                <span class="region-dot" /><span>{o.name}</span><span class="check">✓</span>
-              </div>
-            )}</For>
+            <div class="nav-label">Organization</div>
+            <For each={config.orgs}>{o =>
+              <button onClick={() => go(o.id, params.env)}>{o.name}{o.id === org()?.id && <Icon name="check"/>}</button>}
+            </For>
           </Show>
-          <div class="em-label">Environment</div>
-          <For each={config.environments}>{(e) => (
-            <div class={`switch-item ${e.id === curEnv()?.id ? "sel" : ""}`} onClick={() => goEnv(e.id)}>
-              <span class="region-dot" />
-              <span><div>{e.label}</div><div style={{ "font-size": "11px", color: "var(--ink-faint)" }}>{e.region}</div></span>
-              <span class="check">✓</span>
-            </div>
-          )}</For>
+          <div class="nav-label">Environment</div>
+          <For each={config.environments}>{e =>
+            <button title={e.region} onClick={() => go(params.org, e.id)}>{e.label}{e.id === env()?.id && <Icon name="check"/>}</button>}
+          </For>
         </div>
       </Show>
     </div>

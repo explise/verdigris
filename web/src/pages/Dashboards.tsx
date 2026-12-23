@@ -1,52 +1,73 @@
-/* Dashboards — time-series via the uPlot (canvas) seam = the scale path.
-   Charts get pre-aggregated series from the api; uPlot draws them on canvas. */
-import { createResource, Show } from "solid-js";
-import { useApi } from "@/store";
-import { ViewHead, Card, CardHead, Stat } from "@/ui/primitives";
+import { createResource, For, Show } from "solid-js";
+import { A, useParams } from "@solidjs/router";
+import { useApi, useConfig } from "@/store";
+import { ViewHead, Card, CardHead, Stat, Loaded, Refresh } from "@/ui/primitives";
+import { Icon } from "@/ui/Icon";
 import { TimeSeries, HBars } from "@/charts";
+import { fmtBytes } from "@/lib/format";
+import type { Metrics } from "@/lib/types";
 
 export default function Dashboards() {
   const api = useApi();
-  const [m] = createResource(() => api(), (a) => a.metrics());
+  const [metrics, { refetch }] = createResource(api, a => a.metrics());
+  return <>
+    <ViewHead title="Dashboards" sub="Activity across all stored logs"
+      actions={<Refresh busy={metrics.loading} run={refetch}/>} />
+    <Loaded data={metrics} retry={refetch}>{data => <Overview data={data}/>}</Loaded>
+  </>;
+}
 
-  const httpP99 = () => {
-    const h = m()?.serviceLatency;
-    if (!h?.samples) return "—";
-    return h.p99UpperMs == null ? `> ${h.overflowAboveMs}` : `≤ ${h.p99UpperMs}`;
-  };
-
-  const delta = (d: number, invert = false) => {
-    const good = invert ? d < 0 : d > 0;
-    return <span class={`delta ${good ? "up" : "down"}`}>{d > 0 ? "▲" : "▼"} {Math.abs(d)}% <span class="muted" style={{ "font-weight": 500 }}>vs 1h ago</span></span>;
-  };
-
-  return (
-    <>
-      <ViewHead title="Dashboards" sub="Last 1 hour · auto-refresh 30s"
-        actions={<div class="seg"><button>1h</button><button class="on">6h</button><button>24h</button><button>7d</button></div>} />
-      <Show when={m()} fallback={<div class="empty">loading…</div>}>
-        <div class="view-body">
-          <div class="grid cols-4" style={{ "margin-bottom": "16px" }}>
-            <Stat label="Ingest rate" value={m()!.tiles.ingest.value} unit={m()!.tiles.ingest.unit} delta={delta(m()!.tiles.ingest.delta)} />
-            <Stat label="Error rate" value={m()!.tiles.errors.value} unit={m()!.tiles.errors.unit} delta={delta(m()!.tiles.errors.delta)} />
-            <Stat label="Verdigris HTTP p99" value={httpP99()} unit={m()!.serviceLatency?.samples ? "ms" : undefined}
-              delta={`${m()!.serviceLatency?.samples ?? 0} requests · all routes since process start`} />
-            <Stat label="Stored (30d)" value={m()!.tiles.stored.value} unit={m()!.tiles.stored.unit} delta={delta(m()!.tiles.stored.delta)} />
-          </div>
-          <div class="grid cols-2" style={{ "margin-bottom": "16px" }}>
-            <Card><CardHead title="Ingest rate" hint="events / sec · canvas" /><TimeSeries data={m()!.ingestRate} color="#46c9ab" max={1800} /></Card>
-            <Card><CardHead title="Error rate" hint="% of events" /><TimeSeries data={m()!.errorRate} color="#e36a6a" fill="rgba(227,106,106,0.12)" max={12} /></Card>
-          </div>
-          <div class="grid cols-2">
-            <Card><CardHead title="Log-event p99 latency" />
-              <Show when={m()!.p99Source === "demo" && m()!.p99} fallback={<div class="empty">No measured log-event duration.</div>}>
-                {(series) => <TimeSeries data={series()} color="#dca041" fill="rgba(220,160,65,0.12)" max={2000} />}
-              </Show>
-            </Card>
-            <Card><CardHead title="Log volume by service" hint="GB / 24h" /><HBars items={m()!.volumeByService.map((s) => ({ name: s.name, value: s.gb, label: s.gb + " GB" }))} /></Card>
-          </div>
-        </div>
-      </Show>
-    </>
-  );
+function Overview(props: { data: Metrics }) {
+  const data = props.data;
+  const params = useParams();
+  const demo = useConfig().useMocks;
+  const latency = data.serviceLatency;
+  const httpP99 = !latency?.samples ? "—" : latency.p99UpperMs == null
+    ? `> ${latency.overflowAboveMs}` : `≤ ${latency.p99UpperMs}`;
+  const services = [...data.volumeByService].sort((a,b) => b.gb - a.gb);
+  const charts = [
+    { name: "Ingest rate", data: data.ingestRate, unit: "events/s", color: "--copper" },
+    { name: "Error rate", data: data.errorRate, unit: "%", color: "--coral" },
+  ];
+  return <div class="view-body grid">
+    <div class="grid stat-group cols-4">
+      <Stat label="Average ingest" value={data.ingestRate.length ? data.tiles.ingest.value : "—"} unit="events/s"/>
+      <Stat label="Error rate" value={data.errorRate.length ? data.tiles.errors.value : "—"} unit="%"/>
+      <Stat label="Stored data" value={data.tiles.stored.value} unit="GiB"/>
+      <Stat label="Services" value={services.length || "—"}/>
+    </div>
+    <div class="dashboard-grid">
+      <div class="grid">
+        <For each={charts}>{chart =>
+          <Card class="pad-lg">
+            <CardHead title={chart.name} hint={chart.unit}/>
+            <Show when={chart.data.length > 1} fallback={<p class="empty">Waiting for more samples.</p>}>
+              <TimeSeries data={chart.data} color={chart.color} unit={chart.unit} height={176}/>
+            </Show>
+          </Card>}
+        </For>
+      </div>
+      <div class="grid dashboard-side">
+        <Card class="pad-lg">
+          <CardHead title="Storage by service"/>
+          <Show when={services.length} fallback={<p class="empty">No service data available.</p>}>
+            <div class="service-bars">
+              <HBars items={services.map(s => ({ name: s.name, value: s.gb, label: fmtBytes(s.gb) }))}/>
+            </div>
+            <p class="hint muted">Estimated from each service’s share of events.</p>
+          </Show>
+          <A class="next-link" href={`/${params.org}/${params.env}/storage`}>View storage tiers <Icon name="arrow"/></A>
+        </Card>
+        <Show when={demo && data.p99Source === "demo" && data.p99} fallback={
+          <Stat label="Verdigris HTTP p99" value={httpP99} unit={latency?.samples ? "ms" : undefined}
+            delta={<span class="hint">{(latency?.samples ?? 0).toLocaleString()} requests across all routes since process start</span>}/>
+        }>{series =>
+          <Card class="pad-lg">
+            <CardHead title="Log-event p99" hint="ms" right={<span class="badge">Demo</span>}/>
+            <TimeSeries data={series()} unit="ms" color="--cold" height={105}/>
+          </Card>}
+        </Show>
+      </div>
+    </div>
+  </div>;
 }

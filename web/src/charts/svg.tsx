@@ -1,8 +1,8 @@
 /* SVG renderers — for low-density charts (sparklines, bar lists, donuts).
    Crisp, CSS-styleable, accessible. Not for high-cardinality time-series. */
-import { For } from "solid-js";
+import { createUniqueId, For } from "solid-js";
 
-const C = { copper: "#46c9ab", grid: "#1e2823" };
+const C = { copper: "var(--copper)", grid: "var(--line-soft)" };
 
 export function AreaSVG(props: { data: number[]; color?: string; max?: number; h?: number }) {
   const h = props.h ?? 150, w = 560, pad = 8;
@@ -11,13 +11,13 @@ export function AreaSVG(props: { data: number[]; color?: string; max?: number; h
     return <div class="empty" style={{ height: `${h}px`, display: "grid", "place-items": "center" }}>no data yet</div>;
   }
   const color = props.color ?? C.copper;
-  const max = props.max ?? (Math.max(...props.data) * 1.15 || 1);
+  const max = () => props.max ?? (Math.max(...props.data) * 1.15 || 1);
   const n = () => props.data.length;
   const x = (i: number) => pad + (i / (n() - 1)) * (w - pad * 2);
-  const y = (v: number) => h - pad - (v / max) * (h - pad * 2);
+  const y = (v: number) => h - pad - (v / max()) * (h - pad * 2);
   const line = () => props.data.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)} ${y(v).toFixed(1)}`).join(" ");
   const fill = () => `${line()} L ${x(n() - 1)} ${h - pad} L ${x(0)} ${h - pad} Z`;
-  const id = `g${Math.round(max)}_${n()}`;
+  const id = createUniqueId();
   return (
     <svg viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" style={{ width: "100%", height: `${h}px` }}>
       <defs>

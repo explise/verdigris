@@ -21,7 +21,7 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1] / "dist"
-DEFAULT_SQL = "service:auth status>=500 | last 1h"
+DEFAULT_SQL = "| last 1h"
 LOCK = threading.Lock()
 STATE = {
     "fail_activity": False,
@@ -192,13 +192,13 @@ class Handler(SimpleHTTPRequestHandler):
 def open_app(browser, port):
     page = browser.new_page()
     page.goto(f"http://127.0.0.1:{port}/acme/prod/logs", wait_until="domcontentloaded")
-    page.wait_for_selector(".vrow", timeout=10000)
+    page.wait_for_selector(".logs-row", timeout=10000)
     return page
 
 
 def wait_rows(page, marker):
     page.wait_for_function(
-        "marker => Array.from(document.querySelectorAll('.vrow'))"
+        "marker => Array.from(document.querySelectorAll('.logs-row'))"
         ".some(e => e.innerText.includes(marker))",
         arg=marker,
         timeout=10000,
@@ -206,7 +206,7 @@ def wait_rows(page, marker):
 
 
 def chart_text(page):
-    return page.locator(".histo").inner_text()
+    return page.locator(".logs-activity").inner_text()
 
 
 def test_held(browser, port):
@@ -216,11 +216,11 @@ def test_held(browser, port):
         STATE["hold"][None, DEFAULT_SQL] = ev
     page = open_app(browser, port)
     try:
-        assert "2 rows" in page.locator(".logs-foot").inner_text()
-        wait_for(lambda: "loading activity" in chart_text(page), what="chart loading")
+        assert page.locator("#logs-results-title span").inner_text() == "2"
+        wait_for(lambda: "Loading event volume" in chart_text(page), what="chart loading")
         ev.set()
         page.wait_for_function(
-            "() => document.querySelector('.histo')?.innerText.includes('3 events in chart range')",
+            "() => document.querySelector('.logs-activity')?.innerText.includes('3 events')",
             timeout=10000,
         )
     finally:
@@ -232,12 +232,12 @@ def test_failure(browser, port):
     reset(fail_activity=True)
     page = open_app(browser, port)
     try:
-        assert "2 rows" in page.locator(".logs-foot").inner_text()
+        assert page.locator("#logs-results-title span").inner_text() == "2"
         page.wait_for_function(
-            "() => document.querySelector('.histo')?.innerText.includes('activity unavailable')",
+            "() => document.querySelector('.logs-activity')?.innerText.includes('Event volume unavailable')",
             timeout=10000,
         )
-        assert page.locator(".vrow").count() >= 2
+        assert page.locator(".logs-row").count() >= 2
     finally:
         page.close()
 
@@ -249,28 +249,54 @@ def test_stale(browser, port):
         STATE["hold"][None, "STALE_A"] = ev
     page = open_app(browser, port)
     try:
-        page.fill(".query-input input", "STALE_A")
-        page.locator(".querybar button.primary").click()
+        page.fill("#log-query", "STALE_A")
+        page.locator(".logs-run").click()
         wait_rows(page, "STALE_A")
         wait_for(
             lambda: request_count("activity", "STALE_A") == 1,
             what="held activity request A",
         )
 
-        page.fill(".query-input input", "STALE_B")
-        page.locator(".querybar button.primary").click()
+        page.fill("#log-query", "STALE_B")
+        page.locator(".logs-run").click()
         wait_rows(page, "STALE_B")
         page.wait_for_function(
-            "() => document.querySelector('.histo')?.innerText.includes('7 events in chart range')",
+            "() => document.querySelector('.logs-activity')?.innerText.includes('7 events')",
             timeout=10000,
         )
 
         ev.set()  # late response for A must not replace B's chart
         time.sleep(0.3)
-        assert "7 events in chart range" in chart_text(page)
-        assert "STALE_B failed" in page.locator(".vrow").first.inner_text()
+        assert "7 events" in chart_text(page)
+        assert "STALE_B failed" in page.locator(".logs-row").first.inner_text()
     finally:
         ev.set()
+        page.close()
+
+
+def test_local_filters_and_sql(browser, port):
+    reset()
+    page = open_app(browser, port)
+    try:
+        page.wait_for_selector(".logs-histogram")
+        search = page.get_by_role("searchbox")
+        search.fill("A2")
+        assert page.locator(".logs-message").count() == 1
+        assert "failed 2" in page.locator(".logs-message").inner_text()
+        search.fill("failed 1")
+        assert "failed 1" in page.locator(".logs-message").inner_text()
+        assert request_count("rows") == request_count("activity") == 1
+
+        # A tabular projection must neither scan for activity nor keep the
+        # previous log histogram visible when the resource is disabled.
+        sql = "SELECT level, message FROM logs"
+        page.fill("#log-query", sql)
+        page.locator(".logs-run").click()
+        page.wait_for_selector(".sql-table .logs-row")
+        assert page.locator(".logs-activity").count() == 0
+        assert request_count("rows", sql) == 1
+        assert request_count("activity", sql) == 0
+    finally:
         page.close()
 
 
@@ -279,17 +305,17 @@ def test_cold_gate(browser, port):
     page = open_app(browser, port)
     try:
         page.locator("[data-tier=cold]").click()
-        page.fill(".query-input input", "COLD_QUERY")
-        page.locator(".querybar button.primary").click()
-        page.wait_for_selector(".modal", timeout=10000)
-        assert "This query scans cold storage" in page.locator(".modal").inner_text()
+        page.fill("#log-query", "COLD_QUERY")
+        page.locator(".logs-run").click()
+        page.wait_for_selector(".log-dialog", timeout=10000)
+        assert "Run this cold-tier query?" in page.locator(".log-dialog").inner_text()
         assert request_count("rows", "COLD_QUERY") == 0
         assert request_count("activity", "COLD_QUERY") == 0
 
-        page.get_by_role("button", name="Restore & run").click()
+        page.get_by_role("button", name="Run cold query").click()
         wait_rows(page, "COLD_QUERY")
         page.wait_for_function(
-            "() => document.querySelector('.histo')?.innerText.includes('5 events in chart range')",
+            "() => document.querySelector('.logs-activity')?.innerText.includes('5 events')",
             timeout=10000,
         )
         assert request_count("rows", "COLD_QUERY") == 1
@@ -306,24 +332,24 @@ def test_workspace_switch(browser, port):
     page = open_app(browser, port)
     try:
         page.locator("[data-tier=cold]").click()
-        page.fill(".query-input input", "COLD_QUERY")
-        page.locator(".querybar button.primary").click()
-        page.get_by_role("button", name="Restore & run").click()
+        page.fill("#log-query", "COLD_QUERY")
+        page.locator(".logs-run").click()
+        page.get_by_role("button", name="Run cold query").click()
         wait_rows(page, "prod COLD_QUERY")
         wait_for(
             lambda: request_count("activity", "COLD_QUERY", workspace="prod", tier="cold") == 1,
             what="approved cold activity in the first workspace",
         )
 
-        page.locator(".switcher button.env").click()
-        page.locator(".switch-menu .switch-item").filter(has_text="Staging").click()
+        page.locator(".switcher button.workspace").click()
+        page.locator(".switch-menu button").filter(has_text="Staging").click()
         page.wait_for_url("**/acme/staging/logs")
         wait_for(lambda: request_count("rows", workspace="staging") > 0, what="first staging request")
         assert request_count("rows", workspace="staging", tier="cold") == 0, "approval leaked across workspaces"
         assert request_count("activity", workspace="staging", tier="cold") == 0
         wait_rows(page, "staging " + DEFAULT_SQL)
         page.wait_for_function(
-            "() => document.querySelector('.histo')?.innerText.includes('11 events in chart range')",
+            "() => document.querySelector('.logs-activity')?.innerText.includes('11 events')",
             timeout=10000,
         )
         with page.expect_response(
@@ -332,8 +358,8 @@ def test_workspace_switch(browser, port):
         ):
             held.set()
 
-        assert "11 events in chart range" in chart_text(page)
-        assert "staging " + DEFAULT_SQL in page.locator(".vrow").first.inner_text()
+        assert "11 events" in chart_text(page)
+        assert "staging " + DEFAULT_SQL in page.locator(".logs-row").first.inner_text()
         assert request_count("rows", workspace="staging", tier="cold") == 0
         assert request_count("activity", workspace="staging", tier="cold") == 0
     finally:
@@ -358,13 +384,14 @@ def main():
                 test_held(browser, port)
                 test_failure(browser, port)
                 test_stale(browser, port)
+                test_local_filters_and_sql(browser, port)
                 test_cold_gate(browser, port)
                 test_workspace_switch(browser, port)
             finally:
                 browser.close()
     finally:
         server.shutdown()
-    print("logs rows-first browser fixture: held/failed/stale/cold/workspace OK")
+    print("logs rows-first browser fixture: held/failed/stale/filters/SQL/cold/workspace OK")
 
 
 if __name__ == "__main__":

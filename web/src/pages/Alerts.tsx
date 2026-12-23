@@ -1,9 +1,16 @@
 import { createResource, createSignal, For, Show } from "solid-js";
 import { useApi } from "@/store";
+import { Icon } from "@/ui/Icon";
 import { ViewHead } from "@/ui/primitives";
 import type { NewAlert } from "@/lib/types";
 
 export default function Alerts() {
+  const api = useApi();
+  // Don’t carry drafts, including webhook URLs, into another workspace.
+  return <Show when={api()} keyed>{(_scope) => <AlertRules />}</Show>;
+}
+
+function AlertRules() {
   const api = useApi();
   const [list, { refetch }] = createResource(() => api(), (a) => a.alerts());
   const firing = () => (list() ?? []).filter((a) => a.state === "firing");
@@ -53,37 +60,38 @@ export default function Alerts() {
 
   return (
     <>
-      <ViewHead title="Alerts" sub="Rules evaluated continuously over the hot tier"
-        actions={<button class="btn primary" onClick={() => setOpen(!open())}>+ New alert</button>} />
+      <ViewHead title="Alerts" sub="SQL thresholds and webhook notifications"
+        actions={<button class="btn primary" aria-expanded={open()} onClick={() => setOpen(!open())}>{open() ? "Cancel" : "+ New alert"}</button>} />
       <Show when={list.loading}><div class="empty">loading…</div></Show>
-      <Show when={list()}>
+      <Show when={list.error}><div class="empty" role="alert">Couldn’t load alerts. <button class="btn" onClick={() => refetch()}>Retry</button></div></Show>
+      <Show when={list.state === "ready" && list()}>
         <div class="view-body">
           <Show when={open()}>
             <form class="card pad-lg" style={{ "margin-bottom": "18px" }} onSubmit={submit}>
-              <div style={{ display: "grid", "grid-template-columns": "1fr 2fr", gap: "10px", "margin-bottom": "10px" }}>
-                <input class="input" placeholder="Rule name — e.g. High error volume"
+              <div class="alert-inputs">
+                <input class="input" required aria-label="Rule name" placeholder="Rule name"
                   value={name()} onInput={(e) => setName(e.currentTarget.value)} />
-                <input class="input mono" placeholder="SELECT count(*) AS v FROM logs WHERE level = 'ERROR'"
+                <input class="input mono" required aria-label="SQL query" placeholder="SELECT count(*) AS v FROM logs WHERE level = 'ERROR'"
                   value={sql()} onInput={(e) => setSql(e.currentTarget.value)} />
               </div>
               <div style={{ display: "flex", gap: "10px", "align-items": "center", "flex-wrap": "wrap" }}>
-                <select class="input" style={{ width: "auto" }} value={cmp()}
+                <select class="input" style={{ width: "auto" }} aria-label="Comparator" value={cmp()}
                   onChange={(e) => setCmp(e.currentTarget.value as NewAlert["comparator"])}>
                   <option value="gt">&gt;</option><option value="ge">&ge;</option>
                   <option value="lt">&lt;</option><option value="le">&le;</option>
                 </select>
-                <input class="input mono" type="number" step="any" placeholder="threshold" style={{ width: "130px" }}
+                <input class="input mono" aria-label="Threshold" required type="number" step="any" placeholder="threshold" style={{ width: "130px" }}
                   value={threshold()} onInput={(e) => setThreshold(e.currentTarget.value)} />
-                <select class="input" style={{ width: "auto" }} value={severity()}
+                <select class="input" style={{ width: "auto" }} aria-label="Severity" value={severity()}
                   onChange={(e) => setSeverity(e.currentTarget.value as NewAlert["severity"])}>
                   <option value="critical">critical</option><option value="warning">warning</option><option value="info">info</option>
                 </select>
-                <input class="input mono" placeholder="webhook URL (optional)" style={{ flex: "1", "min-width": "180px" }}
+                <input class="input mono" aria-label="Webhook URL" type="url" placeholder="webhook URL (optional)" style={{ flex: "1", "min-width": "180px" }}
                   value={webhook()} onInput={(e) => setWebhook(e.currentTarget.value)} />
                 <button class="btn primary" type="submit" disabled={busy()}>{busy() ? "Creating…" : "Create rule"}</button>
               </div>
               <div class="muted" style={{ "font-size": "11.5px", "margin-top": "8px" }}>
-                The query must return one number (a <code>v</code> column, or its first numeric column). Evaluated every 15s against the live table.
+                The query must return one number (a <code>v</code> column, or its first numeric column). The threshold is compared with this value.
               </div>
               <Show when={err()}>
                 <div style={{ color: "var(--error)", "font-size": "12.5px", "margin-top": "8px" }}>{err()}</div>
@@ -91,12 +99,11 @@ export default function Alerts() {
             </form>
           </Show>
 
-          <Show when={firing().length}>
-            <div class="card pad-lg" style={{ "border-color": "rgba(227,106,106,.3)", background: "linear-gradient(90deg,var(--error-soft),transparent 50%)", "margin-bottom": "18px" }}>
-              <div class="row"><span class="pulse-dot live" /><b style={{ color: "var(--error)" }}>{firing().length} alert{firing().length > 1 ? "s" : ""} firing</b></div>
-            </div>
-          </Show>
-
+          <div class="alert-summary">
+            <strong>{list()!.length} rules</strong>
+            <span class="badge error">{firing().length} firing</span>
+          </div>
+          <div class="card alert-list">
           <Show when={list()!.length} fallback={<div class="empty" style={{ padding: "48px" }}>No alert rules yet. Click <b>New alert</b> to add one.</div>}>
             <For each={list()}>{(a) => (
               <div class={`alert-row ${a.state}`}>
@@ -112,10 +119,11 @@ export default function Alerts() {
                   <div style={{ "margin-top": "6px" }}>now <b class="mono" style={{ color: a.state === "firing" ? "var(--error)" : "var(--ink)" }}>{a.value}</b> {a.since !== "—" ? "· " + a.since : ""}</div>
                   <div class="muted mono" style={{ "font-size": "11px", "margin-top": "3px" }}>{a.channel}</div>
                 </div>
-                <button class="alert-del" title="Delete rule" aria-label="Delete rule" onClick={() => remove(a.id)}>×</button>
+                <button class="alert-del" title="Delete rule" aria-label={`Delete ${a.name}`} onClick={() => remove(a.id)}><Icon name="trash"/></button>
               </div>
             )}</For>
           </Show>
+          </div>
         </div>
       </Show>
     </>

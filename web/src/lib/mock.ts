@@ -6,7 +6,7 @@
 import type {
   QueryResult, ActivityResult, EstimateResult, Metrics, Alert, NewAlert, Storage, Cost, Pipelines, Settings, LogRow, Level, TierId,
 } from "./types";
-import { TIER_ECON } from "./types";
+import { ERRORS_BY_SERVICE, TIER_ECON } from "./types";
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let _seed = 1337;
@@ -34,43 +34,84 @@ const MSGS: Record<Level, string[]> = {
   ],
   DEBUG: ["cache hit ratio 0.94 over 10s window", "gc pause 12ms heap=512MB/1GB"],
 };
-const LEVELS: Level[] = ["ERROR", "ERROR", "WARN", "INFO", "ERROR", "INFO", "WARN", "DEBUG", "ERROR", "INFO"];
+const LEVELS: Level[] = ["INFO", "INFO", "WARN", "INFO", "DEBUG", "INFO", "WARN", "DEBUG", "ERROR", "INFO"];
 
-export function genLogs(n: number, svc?: string): LogRow[] {
+export function genLogs(n: number, svc?: string, random = rnd): LogRow[] {
   const out: LogRow[] = [];
   let ms = 14 * 3600e3 + 22 * 60e3 + 9e3 + 412;
   for (let i = 0; i < n; i++) {
-    const level = LEVELS[Math.floor(rnd() * LEVELS.length)];
-    const service = svc || SERVICES[Math.floor(rnd() * SERVICES.length)];
-    ms -= Math.floor(rnd() * 380) + 40;
+    const level = LEVELS[Math.floor(random() * LEVELS.length)];
+    const service = svc || SERVICES[Math.floor(random() * SERVICES.length)];
+    ms -= Math.floor(random() * 380) + 40;
     const t = new Date(ms);
     const ts = `${String(t.getUTCHours()).padStart(2, "0")}:${String(t.getUTCMinutes()).padStart(2, "0")}:${String(t.getUTCSeconds()).padStart(2, "0")}.${String(t.getUTCMilliseconds()).padStart(3, "0")}`;
     out.push({
-      ts, level, service, message: MSGS[level][Math.floor(rnd() * MSGS[level].length)],
-      trace_id: "4ac9" + Math.floor(rnd() * 1e6).toString(16) + "d21",
-      attrs: { pod: `${service}-${Math.floor(rnd() * 9)}f${Math.floor(rnd() * 90)}`, region: "us-east-1", status: level === "ERROR" ? 503 : 200 },
+      ts, level, service, message: MSGS[level][Math.floor(random() * MSGS[level].length)],
+      trace_id: "4ac9" + Math.floor(random() * 1e6).toString(16) + "d21",
+      attrs: { pod: `${service}-${Math.floor(random() * 9)}f${Math.floor(random() * 90)}`, region: "us-east-1", status: level === "ERROR" ? 503 : 200 },
     });
   }
   return out;
 }
 
+// A repeatable one-hour incident. Derive the chart and filtered rows from
+// the same events so switching filter presets never invents a second story.
+function demoLogs() {
+  let seed = 1337;
+  const random = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 2 ** 32;
+  };
+  const histogram = Array.from({length: 120}, () => ({total: 0, errors: 0}));
+  const rows = genLogs(2000, undefined, random);
+  for (const row of rows) {
+    const burst = random() < .28;
+    const bin = burst ? 68 + Math.floor((random() + random() + random()) * 9)
+      : Math.floor(random() * histogram.length);
+    const at = Date.UTC(2026, 11, 23, 13, 22) + bin * 30000 + Math.floor(random() * 30000);
+    row.ts = new Date(at).toISOString();
+    if (burst && random() < .47) {
+      row.service = "auth";
+      row.level = "ERROR";
+      row.message = MSGS.ERROR[0];
+      row.attrs = { ...row.attrs, pod: "auth-4f27", status: 401 };
+    }
+    histogram[bin].total++;
+    if (row.level === "ERROR") histogram[bin].errors++;
+  }
+  rows.sort((a,b) => b.ts.localeCompare(a.ts));
+  return {rows, histogram};
+}
+
+const demoAlerts = new Map<string, Alert[]>();
 const TIER_SCAN_GB: Record<TierId, number> = { hot: 0.21, warm: 4.2, cold: 38 };
+
+const corpus = demoLogs();
 
 export const mock = {
   async queryActivity(): Promise<ActivityResult> {
     await wait(180);
     return {
-      histogram: ser(60, 22, 14, 18).map((v) => ({ total: Math.round(v), errors: Math.round(v * (0.2 + rnd() * 0.4)) })),
-      stats: { events: 2481, files: 38, elapsedMs: 12, engine: "datafusion" },
+      histogram: corpus.histogram,
+      stats: { events: corpus.rows.length, files: 38, elapsedMs: 12, engine: "datafusion" },
     };
   },
-  async queryLogs(svc?: string): Promise<QueryResult> {
+  async queryLogs(sql: string, svc?: string): Promise<QueryResult> {
     await wait(140);
-    return {
-      rows: genLogs(2000, svc),  // virtualized table handles this many trivially
-      stats: { events: 2481, scannedBytes: 210e6, elapsedMs: 412, engine: "datafusion", files: 38, wire: "arrow" },
-      histogram: ser(60, 22, 14, 18).map((v) => ({ total: Math.round(v), errors: Math.round(v * (0.2 + rnd() * 0.4)) })),
-    };
+    const level = /(?:^|\s)level:(error|warn|info|debug)\b/i.exec(sql)?.[1]?.toUpperCase();
+    const service = svc || /(?:^|\s)service:([\w-]+)/i.exec(sql)?.[1];
+    const rows = corpus.rows.filter(row => (!level || row.level === level) && (!service || row.service === service));
+    const stats = { events: corpus.rows.length, scannedBytes: 210e6, elapsedMs: 412, engine: "datafusion", files: 38, wire: "arrow" } as const;
+    if (sql.trim().replace(/\s+/g, " ") === ERRORS_BY_SERVICE) {
+      const grouped = SERVICES.map(service => ({
+        service, errors: rows.filter(row => row.service === service && row.level === "ERROR").length,
+      })).filter(row => row.errors).sort((a, b) => b.errors - a.errors);
+      return { kind: "table", rows: grouped, stats, histogram: [] };
+    }
+    if (/^(select|with)\b/i.test(sql.trim())) {
+      throw new Error("Demo mode supports the SQL query in Examples. Connect to Verdigris to run custom SQL.");
+    }
+    return { kind: "events", rows, stats, histogram: [] };
   },
   async estimate(tiers: TierId[]): Promise<EstimateResult> {
     let gb = 0, cost = 0;
@@ -80,26 +121,35 @@ export const mock = {
   async metrics(): Promise<Metrics> {
     await wait(100);
     return {
-      ingestRate: ser(120, 1180, 320, 160), errorRate: ser(120, 6.1, 3.2, 1.6), p99: ser(120, 1240, 480, 220),
+      ingestRate: ser(120, 1180, 180, 210).map((n,i) => n + 420 * Math.exp(-(((i-82)/7)**2))),
+      errorRate: ser(120, 4, 1.7, 2.5).map((n,i) => n + 22 * Math.exp(-(((i-82)/6)**2))),
       p99Source: "demo", serviceLatency: null,
-      volumeByService: SERVICES.map((s) => ({ name: s, gb: +(2 + rnd() * 9).toFixed(1) })),
+      p99: ser(120, 1240, 335, 320),
+      volumeByService: SERVICES.map((s, i) => ({ name: s, gb: [3220, 2512, 1600, 1420, 1170, 950, 500][i] })),
       tiles: {
         ingest: { value: "1.21k", unit: "ev/s", delta: 6.4 }, errors: { value: "6.4", unit: "%", delta: 1.8 },
-        p99: { value: "1.24", unit: "s", delta: -4.2 }, stored: { value: "412", unit: "GB", delta: 2.1 },
+        p99: { value: "1.24", unit: "s", delta: -4.2 }, stored: { value: "11,372", unit: "GiB", delta: 2.1 },
       },
     };
   },
-  async createAlert(_body: NewAlert): Promise<{ id: string }> {
+  async createAlert(body: NewAlert, scope: string): Promise<{ id: string }> {
     await wait(80);
-    return { id: "mock-" + Date.now() };
+    const id = "mock-" + Date.now();
+    const op = {gt: ">", ge: "≥", lt: "<", le: "≤"}[body.comparator];
+    const alert: Alert = {id, name: body.name, state: "ok", severity: body.severity,
+      cond: `${body.sql} ${op} ${body.threshold}`, value: "—", since: "—", channel: "—"};
+    demoAlerts.set(scope, [alert, ...await mock.alerts(scope)]);
+    return { id };
   },
-  async deleteAlert(_id: string): Promise<{ removed: boolean }> {
+  async deleteAlert(id: string, scope: string): Promise<{ removed: boolean }> {
     await wait(60);
-    return { removed: true };
+    const alerts = await mock.alerts(scope);
+    demoAlerts.set(scope, alerts.filter(item => item.id !== id));
+    return { removed: alerts.some(item => item.id === id) };
   },
-  async alerts(): Promise<Alert[]> {
+  async alerts(scope: string): Promise<Alert[]> {
     await wait(80);
-    return [
+    return demoAlerts.get(scope) ?? [
       { id: "a1", name: "auth error rate spike", state: "firing", severity: "critical", cond: "count(level='ERROR' AND service='auth') > 100 over 5m", value: "148", since: "4m ago", channel: "#oncall-auth" },
       { id: "a2", name: "p99 latency SLO breach", state: "firing", severity: "warning", cond: "p99(latency_ms) > 1500 over 10m", value: "1840ms", since: "11m ago", channel: "#sre" },
       { id: "a3", name: "session-store 5xx", state: "ok", severity: "critical", cond: "count(status>=500 AND service='session-store') > 50 over 5m", value: "12", since: "—", channel: "#oncall-platform" },
@@ -112,9 +162,9 @@ export const mock = {
     await wait(100);
     return {
       tiers: [
-        { id: "hot", name: "Hot", class: "S3 Standard", bytesGB: 412, objects: "1.1M", perMonth: 9.48, age: "0–3 days", pct: 18 },
-        { id: "warm", name: "Warm", class: "Glacier Instant", bytesGB: 1840, objects: "640k", perMonth: 7.36, age: "3–30 days", pct: 34 },
-        { id: "cold", name: "Cold", class: "Glacier Flexible", bytesGB: 9120, objects: "210k", perMonth: 32.8, age: "30+ days", pct: 48 },
+        { id: "hot", name: "Hot", class: "S3 Standard", bytesGB: 412, objects: "1.1M", perMonth: 9.48, age: "0–3 days", pct: 4 },
+        { id: "warm", name: "Warm", class: "Glacier Instant", bytesGB: 1840, objects: "640k", perMonth: 7.36, age: "3–30 days", pct: 16 },
+        { id: "cold", name: "Cold", class: "Glacier Flexible", bytesGB: 9120, objects: "210k", perMonth: 32.8, age: "30+ days", pct: 80 },
       ],
       lifecycle: [
         { at: "after 3 days", action: "transition Hot → Warm (Glacier Instant)" },
@@ -138,7 +188,7 @@ export const mock = {
         { label: "Glacier retrieval", usd: 3.66, color: "var(--error)" },
       ],
       spendSeries: ser(days, 2.0, 0.7, 0.5),
-      vsHosted: { ours: 92, hosted: 4180 },
+      vsHosted: { ours: monthly, hosted: 4180 },
       expensiveQueries: [
         { q: "service:* level:ERROR | last 30d", tier: "cold", scanGB: 38, usd: 1.14, user: "ana@acme", when: "1h ago" },
         { q: "trace_id:4ac9* | last 14d", tier: "cold", scanGB: 22, usd: 0.66, user: "deploy-bot", when: "3h ago" },
@@ -176,7 +226,7 @@ export const mock = {
   // live tail: emits an event roughly every `every` ms; returns a stop handle.
   tail(onMsg: (e: LogRow) => void, every = 700) {
     let on = true;
-    const tick = () => { if (!on) return; onMsg(genLogs(1)[0]); setTimeout(tick, every * (0.4 + rnd())); };
+    const tick = () => { if (!on) return; onMsg({ ...genLogs(1)[0], ts: new Date().toISOString() }); setTimeout(tick, every * (0.4 + rnd())); };
     setTimeout(tick, 120);
     return { stop() { on = false; } };
   },

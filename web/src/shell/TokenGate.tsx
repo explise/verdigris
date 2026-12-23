@@ -42,7 +42,7 @@ export function TokenGate() {
           </p>
           <input
             class="input mono"
-            type="password"
+            type="password" aria-label="API token"
             placeholder="paste token…"
             autocomplete="off"
             value={value()}

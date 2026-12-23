@@ -45,11 +45,15 @@ export interface QueryStats {
 
 export interface HistogramBucket { total: number; errors: number; }
 
-export interface QueryResult {
-  rows: LogRow[];
+export type QueryResult = {
   stats: QueryStats;
   histogram: HistogramBucket[];
-}
+} & (
+  | { kind: "events"; rows: LogRow[] }
+  | { kind: "table"; rows: Record<string, unknown>[] }
+);
+
+export const ERRORS_BY_SERVICE = "SELECT service, count(*) AS errors FROM logs WHERE level = 'ERROR' GROUP BY service ORDER BY errors DESC";
 
 /** `/v1/query/activity`: the chart strip only, with its own aggregate total. */
 export interface ActivityResult {
@@ -59,6 +63,7 @@ export interface ActivityResult {
 
 export interface EstimateResult {
   scanGB: number;
+  scanBytes?: number;
   costUsd: number;
   coldRestore: boolean;
 }
@@ -96,12 +101,12 @@ export interface NewAlert {
 
 export interface Tier {
   id: TierId; name: string; class: string;
-  bytesGB: number; objects: string; perMonth: number; age: string; pct: number;
+  bytesGB: number; objects: string | number; perMonth: number; age?: string; pct: number;
 }
 export interface Storage {
   tiers: Tier[];
   lifecycle: { at: string; action: string }[];
-  compaction: { smallFiles: string; compacted: string; targetSize: string; lastRun: string; reclaimedGB: number; status: string };
+  compaction: { smallFiles: string | number; compacted: string | number; targetSize: string; retiredFiles?: number; lastRun?: string; reclaimedGB?: number; status: string };
   totalGB: number; totalPerMonth: number;
 }
 
