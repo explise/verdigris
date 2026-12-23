@@ -4,8 +4,10 @@ import { render } from "solid-js/web";
 import { loadRuntimeConfig } from "@/config/runtime";
 import App from "@/App";
 
+// Self-hosted so on-prem and air-gapped installs make no external requests.
+import "@fontsource-variable/geist";
+import "@fontsource-variable/geist-mono";
 import "@/ui/app.css";
-import "@/ui/extra.css";
 
 async function boot() {
   await loadRuntimeConfig();

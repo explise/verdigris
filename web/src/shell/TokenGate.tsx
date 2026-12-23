@@ -9,18 +9,19 @@ import { createSignal, onCleanup, Show } from "solid-js";
 import { getConfig } from "@/config/runtime";
 import { getToken, setToken, clearToken, onAuthRequired } from "@/lib/session";
 
-export function TokenGate() {
-  const cfg = getConfig();
-  const [needed, setNeeded] = createSignal(cfg.auth.kind === "token" && !getToken());
+export function TokenGate(props: { onNeeded: (needed: boolean) => void }) {
+  const [needed, setNeeded] = createSignal(getConfig().auth.kind === "token" && !getToken());
   const [rejected, setRejected] = createSignal(false);
   const [value, setValue] = createSignal("");
+  props.onNeeded(needed());
 
-  const off = onAuthRequired(() => {
+  onCleanup(onAuthRequired(() => {
+    // With no token stored, nothing was rejected: the user simply hasn't signed in.
+    if (getToken()) setRejected(true);
     clearToken();
-    setRejected(true);
     setNeeded(true);
-  });
-  onCleanup(off);
+    props.onNeeded(true);
+  }));
 
   const submit = (e: Event) => {
     e.preventDefault();
@@ -32,30 +33,21 @@ export function TokenGate() {
 
   return (
     <Show when={needed()}>
-      <div class="token-gate" role="dialog" aria-modal="true" aria-label="API token required">
-        <form class="token-gate-card" onSubmit={submit}>
-          <h2>API token required</h2>
-          <p class="token-gate-msg">
+      <div class="gate" role="dialog" aria-modal="true" aria-labelledby="gate-title">
+        <form onSubmit={submit}>
+          <h1 id="gate-title">Enter your API token</h1>
+          <p role="status">
             {rejected()
-              ? "That token was rejected or has been revoked. Paste a valid API token to continue."
-              : "This Verdigris deployment has authentication enabled. Paste your API token to continue."}
+              ? "That token was rejected or has been revoked. Paste a valid token to continue."
+              : "This Verdigris deployment requires a token."}
           </p>
-          <input
-            class="input mono"
-            type="password"
-            placeholder="paste token…"
-            autocomplete="off"
-            value={value()}
-            onInput={(e) => setValue(e.currentTarget.value)}
-            autofocus
-          />
-          <button class="btn primary" type="submit" disabled={!value().trim()}>
-            Continue
-          </button>
-          <p class="token-gate-hint">
-            Tokens are issued by an administrator (<code>POST /v1/auth/tokens</code>) and stored
-            only in this browser.
-          </p>
+          <label class="field">
+            <span>API token</span>
+            <input class="input mono" type="password" autocomplete="off" value={value()} autofocus
+              onInput={(e) => setValue(e.currentTarget.value)} />
+          </label>
+          <button class="btn primary" type="submit" disabled={!value().trim()}>Continue</button>
+          <p>An administrator issues tokens with <code>POST /v1/auth/tokens</code>. Yours is stored only in this browser.</p>
         </form>
       </div>
     </Show>

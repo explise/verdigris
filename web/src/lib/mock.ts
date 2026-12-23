@@ -36,40 +36,81 @@ const MSGS: Record<Level, string[]> = {
 };
 const LEVELS: Level[] = ["ERROR", "ERROR", "WARN", "INFO", "ERROR", "INFO", "WARN", "DEBUG", "ERROR", "INFO"];
 
+/** Rows newest first, ending now, spaced to cover roughly the last hour. */
 export function genLogs(n: number, svc?: string): LogRow[] {
   const out: LogRow[] = [];
-  let ms = 14 * 3600e3 + 22 * 60e3 + 9e3 + 412;
+  let ms = Date.now();
   for (let i = 0; i < n; i++) {
     const level = LEVELS[Math.floor(rnd() * LEVELS.length)];
     const service = svc || SERVICES[Math.floor(rnd() * SERVICES.length)];
-    ms -= Math.floor(rnd() * 380) + 40;
-    const t = new Date(ms);
-    const ts = `${String(t.getUTCHours()).padStart(2, "0")}:${String(t.getUTCMinutes()).padStart(2, "0")}:${String(t.getUTCSeconds()).padStart(2, "0")}.${String(t.getUTCMilliseconds()).padStart(3, "0")}`;
     out.push({
-      ts, level, service, message: MSGS[level][Math.floor(rnd() * MSGS[level].length)],
+      ts: new Date(ms).toISOString(), level, service, message: MSGS[level][Math.floor(rnd() * MSGS[level].length)],
       trace_id: "4ac9" + Math.floor(rnd() * 1e6).toString(16) + "d21",
       attrs: { pod: `${service}-${Math.floor(rnd() * 9)}f${Math.floor(rnd() * 90)}`, region: "us-east-1", status: level === "ERROR" ? 503 : 200 },
     });
+    ms -= Math.floor(rnd() * 3400) + 40;
+  }
+  return out;
+}
+
+/** Enough of the search syntax for the demo to respond to edits: field terms,
+    comparisons, and free text. Raw SQL and `| last …` are not evaluated. */
+function matches(r: LogRow, sql: string): boolean {
+  if (/^\s*(select|with)\b/i.test(sql)) return true;
+  return sql.split("|")[0].split(/\s+/).filter(Boolean).every((term) => {
+    const m = /^(\w+)(==|!=|>=|<=|=|:|>|<)(.+)$/.exec(term);
+    if (!m) return r.message.toLowerCase().includes(term.toLowerCase());
+    const [, key, op, want] = m;
+    const have = String((r as unknown as Record<string, unknown>)[key] ?? r.attrs[key] ?? "");
+    if (op === "!=") return have.toLowerCase() !== want.toLowerCase();
+    if (op === ">=") return +have >= +want;
+    if (op === "<=") return +have <= +want;
+    if (op === ">") return +have > +want;
+    if (op === "<") return +have < +want;
+    return have.toLowerCase() === want.toLowerCase();
+  });
+}
+
+let _rows: LogRow[] | null = null;
+const select = (sql: string, svc?: string) =>
+  (_rows ??= genLogs(2000)).filter((r) => (!svc || r.service === svc) && matches(r, sql));
+
+function histogram(rows: LogRow[], buckets = 60) {
+  const out = Array.from({ length: rows.length ? buckets : 0 }, () => ({ total: 0, errors: 0 }));
+  if (!rows.length) return out;
+  const hi = Date.parse(rows[0].ts), lo = Date.parse(rows[rows.length - 1].ts), span = hi - lo || 1;
+  for (const r of rows) {
+    const b = out[Math.min(buckets - 1, Math.floor(((Date.parse(r.ts) - lo) / span) * buckets))];
+    b.total++;
+    if (r.level === "ERROR") b.errors++;
   }
   return out;
 }
 
 const TIER_SCAN_GB: Record<TierId, number> = { hot: 0.21, warm: 4.2, cold: 38 };
 
+let ALERTS: Alert[] = [
+  { id: "a1", name: "auth error rate spike", state: "firing", severity: "critical", cond: "count(level='ERROR' AND service='auth') > 100 over 5m", value: "148", since: "4m ago", channel: "#oncall-auth" },
+  { id: "a2", name: "p99 latency SLO breach", state: "firing", severity: "warning", cond: "p99(latency_ms) > 1500 over 10m", value: "1840ms", since: "11m ago", channel: "#sre" },
+  { id: "a3", name: "session-store 5xx", state: "ok", severity: "critical", cond: "count(status>=500 AND service='session-store') > 50 over 5m", value: "12", since: "—", channel: "#oncall-platform" },
+  { id: "a4", name: "ingest pipeline lag", state: "ok", severity: "warning", cond: "ingest_lag_seconds > 30", value: "3s", since: "—", channel: "#data-eng" },
+  { id: "a5", name: "cold-tier query budget", state: "ok", severity: "info", cond: "sum(glacier_retrieval_usd) per day > $50", value: "$8.40", since: "—", channel: "#finops" },
+  { id: "a6", name: "compaction backlog", state: "ok", severity: "warning", cond: "uncompacted_small_files > 500k", value: "182k", since: "—", channel: "#data-eng" },
+];
+
 export const mock = {
-  async queryActivity(): Promise<ActivityResult> {
+  async queryActivity(sql: string): Promise<ActivityResult> {
     await wait(180);
-    return {
-      histogram: ser(60, 22, 14, 18).map((v) => ({ total: Math.round(v), errors: Math.round(v * (0.2 + rnd() * 0.4)) })),
-      stats: { events: 2481, files: 38, elapsedMs: 12, engine: "datafusion" },
-    };
+    const rows = select(sql);
+    return { histogram: histogram(rows), stats: { events: rows.length, files: 38, elapsedMs: 12, engine: "datafusion" } };
   },
-  async queryLogs(svc?: string): Promise<QueryResult> {
+  async queryLogs(sql: string, svc?: string): Promise<QueryResult> {
     await wait(140);
+    const rows = select(sql, svc);
     return {
-      rows: genLogs(2000, svc),  // virtualized table handles this many trivially
-      stats: { events: 2481, scannedBytes: 210e6, elapsedMs: 412, engine: "datafusion", files: 38, wire: "arrow" },
-      histogram: ser(60, 22, 14, 18).map((v) => ({ total: Math.round(v), errors: Math.round(v * (0.2 + rnd() * 0.4)) })),
+      rows,
+      stats: { events: rows.length, scannedBytes: 210e6, elapsedMs: 412, engine: "datafusion", files: 38, wire: "arrow" },
+      histogram: histogram(rows),
     };
   },
   async estimate(tiers: TierId[]): Promise<EstimateResult> {
@@ -89,24 +130,21 @@ export const mock = {
       },
     };
   },
-  async createAlert(_body: NewAlert): Promise<{ id: string }> {
+  async createAlert(a: NewAlert): Promise<{ id: string }> {
     await wait(80);
-    return { id: "mock-" + Date.now() };
+    const id = "mock-" + Date.now();
+    const sym = { gt: ">", ge: ">=", lt: "<", le: "<=" }[a.comparator];
+    ALERTS = [...ALERTS, { id, name: a.name, state: "ok", severity: a.severity, cond: `${a.sql} ${sym} ${a.threshold}`, value: "0", since: "—", channel: a.webhook ?? "—" }];
+    return { id };
   },
-  async deleteAlert(_id: string): Promise<{ removed: boolean }> {
+  async deleteAlert(id: string): Promise<{ removed: boolean }> {
     await wait(60);
+    ALERTS = ALERTS.filter((a) => a.id !== id);
     return { removed: true };
   },
   async alerts(): Promise<Alert[]> {
     await wait(80);
-    return [
-      { id: "a1", name: "auth error rate spike", state: "firing", severity: "critical", cond: "count(level='ERROR' AND service='auth') > 100 over 5m", value: "148", since: "4m ago", channel: "#oncall-auth" },
-      { id: "a2", name: "p99 latency SLO breach", state: "firing", severity: "warning", cond: "p99(latency_ms) > 1500 over 10m", value: "1840ms", since: "11m ago", channel: "#sre" },
-      { id: "a3", name: "session-store 5xx", state: "ok", severity: "critical", cond: "count(status>=500 AND service='session-store') > 50 over 5m", value: "12", since: "—", channel: "#oncall-platform" },
-      { id: "a4", name: "ingest pipeline lag", state: "ok", severity: "warning", cond: "ingest_lag_seconds > 30", value: "3s", since: "—", channel: "#data-eng" },
-      { id: "a5", name: "cold-tier query budget", state: "ok", severity: "info", cond: "sum(glacier_retrieval_usd) per day > $50", value: "$8.40", since: "—", channel: "#finops" },
-      { id: "a6", name: "compaction backlog", state: "ok", severity: "warning", cond: "uncompacted_small_files > 500k", value: "182k", since: "—", channel: "#data-eng" },
-    ];
+    return ALERTS;
   },
   async storage(): Promise<Storage> {
     await wait(100);
@@ -119,7 +157,7 @@ export const mock = {
       lifecycle: [
         { at: "after 3 days", action: "transition Hot → Warm (Glacier Instant)" },
         { at: "after 30 days", action: "transition Warm → Cold (Glacier Flexible)" },
-        { at: "after 400 days", action: "expire (delete) — configurable" },
+        { at: "after 400 days", action: "expire (delete)" },
       ],
       compaction: { smallFiles: "182k", compacted: "38.2k", targetSize: "256 MB", lastRun: "2m ago", reclaimedGB: 41, status: "running" },
       totalGB: 11372, totalPerMonth: 49.64,
@@ -128,7 +166,9 @@ export const mock = {
   async cost(days = 30): Promise<Cost> {
     await wait(90);
     const monthly = 61.7;
+    const today = Math.floor(Date.now() / 864e5) * 864e5;
     return {
+      rangeDays: days,
       monthToDate: monthly, projected: +(monthly * days / 30).toFixed(1), lastMonth: 88.1,
       breakdown: [
         { label: "Hot storage (S3 Standard)", usd: 9.48, color: "var(--hot)" },
@@ -138,7 +178,8 @@ export const mock = {
         { label: "Glacier retrieval", usd: 3.66, color: "var(--error)" },
       ],
       spendSeries: ser(days, 2.0, 0.7, 0.5),
-      vsHosted: { ours: 92, hosted: 4180 },
+      spendDaysUtcMs: Array.from({ length: days }, (_, i) => today - (days - 1 - i) * 864e5),
+      vsHosted: { ours: monthly, hosted: 4180 },
       expensiveQueries: [
         { q: "service:* level:ERROR | last 30d", tier: "cold", scanGB: 38, usd: 1.14, user: "ana@acme", when: "1h ago" },
         { q: "trace_id:4ac9* | last 14d", tier: "cold", scanGB: 22, usd: 0.66, user: "deploy-bot", when: "3h ago" },

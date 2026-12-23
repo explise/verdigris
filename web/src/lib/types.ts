@@ -61,6 +61,10 @@ export interface EstimateResult {
   scanGB: number;
   costUsd: number;
   coldRestore: boolean;
+  /** Modeled Glacier restore wait. Absent in mock mode. */
+  restoreMs?: number;
+  filesTouched?: number;
+  filesTotal?: number;
 }
 
 export interface MetricTile { value: string; unit: string; delta: number; }
@@ -96,16 +100,17 @@ export interface NewAlert {
 
 export interface Tier {
   id: TierId; name: string; class: string;
-  bytesGB: number; objects: string; perMonth: number; age: string; pct: number;
+  bytesGB: number; objects: string | number; perMonth: number; age?: string; pct: number;
 }
 export interface Storage {
   tiers: Tier[];
   lifecycle: { at: string; action: string }[];
-  compaction: { smallFiles: string; compacted: string; targetSize: string; lastRun: string; reclaimedGB: number; status: string };
+  /** `lastRun` and `reclaimedGB` are not reported by the live backend. */
+  compaction: { smallFiles: string | number; compacted: string | number; targetSize: string; lastRun?: string; reclaimedGB?: number; status: string };
   totalGB: number; totalPerMonth: number;
 }
 
-export interface CostBreakdownItem { label: string; usd: number; color: string; }
+export interface CostBreakdownItem { label: string; usd: number; color?: string; }
 export interface ExpensiveQuery { q: string; tier: TierId; scanGB: number; usd: number; user: string; when: string; }
 export interface Cost {
   /** Projection horizon the server used, echoed back (7 | 30 | 90). */
@@ -126,7 +131,7 @@ export interface Pipelines {
 }
 
 export interface Settings {
-  bucket: string; region: string; iamRole: string;
+  bucket: string; region: string; iamRole?: string;
   retentionDays: number; queryCompute: number; confirmColdScans: boolean;
   routing: { match: string; tier: TierId }[];
 }

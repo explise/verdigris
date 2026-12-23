@@ -38,7 +38,8 @@ function normalizeTs(ts: unknown): string {
 export interface Api {
   queryLogs(opts: { sql: string; service?: string; tiers: TierId[] }): Promise<QueryResult>;
   queryActivity(opts: { sql: string; tiers: TierId[] }): Promise<ActivityResult>;
-  estimate(tiers: TierId[]): Promise<EstimateResult>;
+  /** Pass the query so the quote covers only the files it would read. */
+  estimate(opts: { sql: string; tiers: TierId[] }): Promise<EstimateResult>;
   tail(onMsg: (e: LogRow) => void, every?: number): { stop(): void };
   metrics(): Promise<Metrics>;
   alerts(): Promise<Alert[]>;
@@ -55,7 +56,7 @@ export function createApi(scope: Scope): Api {
 
   return {
     async queryLogs({ sql, service, tiers }) {
-      if (!live) return mock.queryLogs(service);
+      if (!live) return mock.queryLogs(sql, service);
       // One /v1/query round-trip returns { rows, stats, histogram } across either
       // wire — Arrow (columnar rows + stats/histogram in headers) or a JSON
       // envelope; the transport negotiates and normalizes that. Adapt rows here:
@@ -77,10 +78,10 @@ export function createApi(scope: Scope): Api {
     queryActivity({ sql, tiers }) {
       return live
         ? json<ActivityResult>("/query/activity", scope, { sql, tiers })
-        : mock.queryActivity();
+        : mock.queryActivity(sql);
     },
-    estimate(tiers) {
-      return live ? json<EstimateResult>("/query/estimate", scope, { tiers }) : mock.estimate(tiers);
+    estimate({ sql, tiers }) {
+      return live ? json<EstimateResult>("/query/estimate", scope, { sql, tiers }) : mock.estimate(tiers);
     },
     tail(onMsg, every) {
       // Mock mode: the in-memory ticker. Live mode: a real SSE stream from

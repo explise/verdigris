@@ -1,176 +1,244 @@
-/* Logs — flagship explore view.
-   Demonstrates the scale primitives: a VIRTUALIZED table (renders ~30 of N
-   rows), the live cost estimate, the cold-scan confirm gate, and a wire-format
-   badge showing arrow vs json. Data flows through the tenant-scoped api seam. */
-import { createResource, createSignal, createMemo, For, Show, createEffect, onMount } from "solid-js";
+/* Logs — the flagship explore view.
+   A VIRTUALIZED table (renders ~30 of N rows), a cost quote for the exact query
+   before it runs, and the cold-scan confirm gate. */
+import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show } from "solid-js";
 import { createVirtualizer } from "@tanstack/solid-virtual";
-import { useApi } from "@/store";
 import type { Api } from "@/lib/api";
 import type { LogRow, TierId } from "@/lib/types";
-import { fmtBytes, usd } from "@/lib/format";
+import { TIER_ECON } from "@/lib/types";
+import { Dialog, Tier } from "@/ui/primitives";
+import { count, errorText, fmtBytes, splitTs, usd } from "@/lib/format";
 
-// backend sends ISO timestamps; show just the time-of-day
-const fmtTs = (ts: string) => (/[T ](\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?)/.exec(ts || "") ?? [, ts])[1];
+const TIERS: TierId[] = ["hot", "warm", "cold"];
+const ROW_H = 32;
 
-const ALL_TIERS: { id: TierId; t: string }[] = [
-  { id: "hot", t: "0.4s" }, { id: "warm", t: "~6s" }, { id: "cold", t: "restore" },
-];
+/** Raw SQL can return any columns; the adapter adds empty `ts`/`attrs` keys. */
+const isLog = (r: LogRow) => r.message !== undefined && r.level !== undefined;
+const cells = (r: LogRow) =>
+  Object.entries(r).filter(([k, v]) => !(k === "ts" && v === "") && k !== "attrs");
+const show = (v: unknown) => (v === null || v === undefined ? "" : typeof v === "object" ? JSON.stringify(v) : String(v));
 
-export default function Logs() {
-  const api = useApi();
-  return <Show when={api()} keyed>{(workspace) => <WorkspaceLogs api={workspace} />}</Show>;
-}
-
-function WorkspaceLogs(props: { api: Api }) {
-  const [sql, setSql] = createSignal("service:auth status>=500 | last 1h");
+export default function Logs(props: { api: Api }) {
+  const [sql, setSql] = createSignal("level!=debug | last 1h");
   const [tiers, setTiers] = createSignal<TierId[]>(["hot", "warm"]);
   const [gate, setGate] = createSignal(true);
-  const [confirm, setConfirm] = createSignal(false);
-  const [lang, setLang] = createSignal<"SQL" | "DSL">("SQL");
+  const [confirming, setConfirming] = createSignal(false);
 
-  // `submitted` is the query that has actually been RUN — the resource keys on it,
-  // so editing the box doesn't refetch until Run/Enter. A fresh object each time
+  // `submitted` is the query that has actually been RUN. A fresh object each time
   // means Run always re-executes, even with unchanged text.
   const [submitted, setSubmitted] = createSignal({ sql: sql(), tiers: tiers() });
   const [query] = createResource(submitted, (q) => props.api.queryLogs(q));
-  // A new workspace starts its own resources and cold approval. Inside one
-  // workspace, the submitted query keys both independent responses.
-  const [activity, { refetch: refetchActivity }] = createResource(
-    submitted, (q) => props.api.queryActivity(q),
-  );
-  const activityTotal = createMemo(() => {
-    // Do not read the resource value while it is errored: Solid re-throws the
-    // resource error from the accessor, which would take down the row view.
-    if (activity.error || activity.loading) return 0;
-    return (activity()?.histogram ?? []).reduce((n, b) => n + (b.total || 0), 0);
-  });
-  const [est] = createResource(tiers, (t) => props.api.estimate(t));
+  const [activity, { refetch: retryActivity }] = createResource(submitted, (q) => props.api.queryActivity(q));
 
-  const execute = () => setSubmitted({ sql: sql(), tiers: tiers() });
+  // The quote follows what is typed, after a pause, so it is known before Run.
+  const [quoted, setQuoted] = createSignal(submitted());
+  const [est] = createResource(quoted, (q) => props.api.estimate(q));
+  createEffect(on([sql, tiers], ([s, t]) => {
+    const timer = setTimeout(() => setQuoted({ sql: s, tiers: t }), 300);
+    onCleanup(() => clearTimeout(timer));
+  }, { defer: true }));
+  const quote = () => (est.error || est.loading ? undefined : est());
 
-  const toggleTier = (id: TierId) =>
-    setTiers((cur) => (cur.includes(id) ? (cur.length > 1 ? cur.filter((x) => x !== id) : cur) : [...cur, id]));
+  const execute = () => { setSelected(null); setSubmitted({ sql: sql(), tiers: tiers() }); };
+  const run = () => {
+    if (gate() && tiers().includes("cold")) {
+      setQuoted({ sql: sql(), tiers: tiers() });
+      setConfirming(true);
+    } else execute();
+  };
+  const toggleTier = (id: TierId) => setTiers((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : TIERS.filter((t) => t === id || cur.includes(t))));
 
-  // Cold scans go through the confirm gate first; everything else runs immediately.
-  const run = () => { if (gate() && tiers().includes("cold")) { setConfirm(true); return; } execute(); };
+  // Reading a failed resource re-throws, so check `.error` first.
+  const result = () => (query.error ? undefined : query.latest);
+  const rows = createMemo<LogRow[]>(() => result()?.rows ?? []);
+  const generic = createMemo(() => { const r = rows()[0]; return r && !isLog(r) ? cells(r).map(([k]) => k) : null; });
+  const cols = () => (generic() ? `repeat(${generic()!.length}, minmax(140px, 1fr))` : undefined);
 
-  // virtualized rows
-  let scrollEl!: HTMLDivElement;
-  const rows = createMemo<LogRow[]>(() => query()?.rows ?? []);
+  let scroller!: HTMLDivElement;
   const virt = createVirtualizer({
     get count() { return rows().length; },
-    getScrollElement: () => scrollEl,
-    estimateSize: () => 33,
+    getScrollElement: () => scroller,
+    estimateSize: () => ROW_H,
     overscan: 14,
   });
 
-  const [openRow, setOpenRow] = createSignal<number | null>(null);
+  const [selected, setSelected] = createSignal<number | null>(null);
+  const current = () => { const i = selected(); return i === null ? undefined : rows()[i]; };
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === "Escape") return setSelected(null);
+    const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
+    if (!step || !rows().length) return;
+    e.preventDefault();
+    const next = Math.max(0, Math.min(rows().length - 1, (selected() ?? -1) + step));
+    setSelected(next);
+    virt.scrollToIndex(next);
+  };
 
   return (
-    <>
-      <div class="query-shell">
-        <div class="querybar">
-          <div class="query-input">
-            <span class="qicon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.2-3.2" /></svg></span>
-            <input value={sql()} spellcheck={false} onInput={(e) => setSql(e.currentTarget.value)} onKeyDown={(e) => e.key === "Enter" && run()} />
-            <span class="lang-toggle" onClick={() => setLang(lang() === "SQL" ? "DSL" : "SQL")}>{lang()}</span>
-          </div>
-          <button class="btn primary" style={{ height: "50px", padding: "0 26px" }} onClick={run}>Run</button>
+    <div class="page fixed">
+      <h1 class="sr-only">Logs</h1>
+      <form class="query" onSubmit={(e) => { e.preventDefault(); run(); }}>
+        <div class="query-line">
+          <input class="input" aria-label="Search or SQL query" spellcheck={false} autocapitalize="off" autocomplete="off"
+            placeholder="service:auth status>=500 | last 1h, or SELECT …"
+            value={sql()} onInput={(e) => setSql(e.currentTarget.value)} />
+          <button class="btn primary" type="submit" disabled={!tiers().length}>Run query</button>
         </div>
-
-        <div class="meta-row">
-          <span class="tier-label">tier</span>
-          <div class="pills">
-            <For each={ALL_TIERS}>{(p) => (
-              <span class={`pill ${tiers().includes(p.id) ? "sel" : ""}`} data-tier={p.id} onClick={() => toggleTier(p.id)}>
-                <span class="dot" />{p.id} <span class="t-time">· {p.t}</span>
-              </span>
+        <div class="query-options">
+          <div class="tiers" role="group" aria-label="Storage tiers to search">
+            <For each={TIERS}>{(id) => (
+              <label class="check">
+                <input type="checkbox" checked={tiers().includes(id)} onChange={() => toggleTier(id)} />
+                <Tier id={id} />
+              </label>
             )}</For>
           </div>
-          <div class="cost">
-            <span class={`chk ${gate() ? "on" : ""}`} title="Require confirmation before cold-tier scans" onClick={() => setGate(!gate())}>
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7" /></svg>
-            </span>
-            this query scans <b>~{fmtBytes(est()?.scanGB ?? 0)}</b> ·{" "}
-            <span class={`dollar ${!est()?.costUsd ? "free" : est()!.costUsd < 0.5 ? "warn" : "danger"}`}>
-              {!est()?.costUsd ? "~$0.00" : "~" + usd(est()!.costUsd)}
-            </span>
-          </div>
-        </div>
-
-        <div class="histo">
-          <Show
-            when={!activity.error}
-            fallback={
-              <div class="histo-state">
-                activity unavailable{" "}
-                <button type="button" class="btn sm" onClick={() => refetchActivity()}>Retry</button>
-              </div>
-            }
-          >
-            <Show when={!activity.loading} fallback={<div class="histo-state">loading activity…</div>}>
-              <For each={activity()?.histogram ?? []}>{(b) => {
-                // normalize against the tallest bucket so bars are correct at any data scale
-                const max = Math.max(1, ...(activity()?.histogram ?? []).map((x) => x.total || 0));
-                return (
-                  <div class="bar" style={{ height: `${Math.max(3, Math.min(100, (b.total / max) * 100))}%` }} title={`${b.total} events · ${b.errors} errors`}>
-                    <div class="err" style={{ height: `${b.total ? (b.errors / b.total) * 100 : 0}%` }} />
-                  </div>
-                );
-              }}</For>
+          <label class="check">
+            <input type="checkbox" checked={gate()} onChange={(e) => setGate(e.currentTarget.checked)} />
+            Confirm before cold scans
+          </label>
+          <span class="estimate" aria-live="polite">
+            <Show when={tiers().length} fallback="Select at least one tier">
+              <Show when={!est.error} fallback="Estimate unavailable for this query">
+                <Show when={quote()} fallback="Estimating…">
+                  {(q) => <>Will scan <b>{fmtBytes(q().scanGB)}</b> for about <b>{usd(q().costUsd)}</b></>}
+                </Show>
+              </Show>
             </Show>
-          </Show>
-          <Show when={!activity.loading && !activity.error}>
-            <span class="histo-total">{activityTotal().toLocaleString()} events in chart range</span>
-          </Show>
+          </span>
         </div>
-      </div>
+        <Activity res={activity} retry={retryActivity} />
+      </form>
 
-      <div class="vlog-head"><div>Timestamp</div><div>Level</div><div>Service</div><div>Message</div></div>
-      <div class="vlog" ref={scrollEl}>
-        <div style={{ height: `${virt.getTotalSize()}px`, position: "relative" }}>
-          <For each={virt.getVirtualItems()}>{(vi) => {
-            const r = () => rows()[vi.index];
-            return (
-              <div class="vrow" data-lvl={r().level} style={{ height: "33px", transform: `translateY(${vi.start}px)` }}
-                onClick={() => setOpenRow(openRow() === vi.index ? null : vi.index)}>
-                <div class="c-ts">{fmtTs(r().ts)}</div><div class="c-lvl">{r().level}</div>
-                <div class="c-svc">{r().service}</div><div class="c-msg">{r().message}</div>
+      <div class="results">
+        <Show when={!query.error} fallback={
+          <div class="state" role="alert"><strong>The query failed</strong><p>{errorText(query.error)}</p></div>
+        }>
+          <Show when={rows().length || query.loading} fallback={
+            <div class="state">
+              <strong>No matching logs</strong>
+              <p>Widen the time window, include another tier, or remove a filter. Filters look like <code>service:auth</code>, <code>status&gt;=500</code>, or a word from the message.</p>
+            </div>
+          }>
+            <div class="log-scroll" ref={scroller} role="grid" aria-label="Query results" aria-rowcount={rows().length} aria-busy={query.loading}
+              tabindex="0" aria-activedescendant={selected() === null ? undefined : `row-${selected()}`} onKeyDown={onKey}
+              style={cols() ? { "--cols": cols() } : undefined}>
+              <div style={cols() ? { "min-width": "max-content" } : undefined}>
+                <div class="log-head" role="row">
+                  <Show when={generic()} fallback={<>
+                    <div role="columnheader">Time (UTC)</div><div role="columnheader">Level</div>
+                    <div role="columnheader" class="s">Service</div><div role="columnheader">Message</div>
+                  </>}>
+                    {(names) => <For each={names()}>{(n) => <div role="columnheader">{n}</div>}</For>}
+                  </Show>
+                </div>
+                <div style={{ height: `${virt.getTotalSize()}px`, position: "relative" }}>
+                  <For each={virt.getVirtualItems()}>{(vi) => (
+                    <Show when={rows()[vi.index]}>{(r) => (
+                      <div class="log-row" role="row" id={`row-${vi.index}`} aria-rowindex={vi.index + 1} aria-selected={selected() === vi.index}
+                        data-level={r().level} style={{ transform: `translateY(${vi.start}px)` }}
+                        onClick={() => setSelected(selected() === vi.index ? null : vi.index)}>
+                        <Show when={!generic()} fallback={<For each={generic()!}>{(k) => <div role="gridcell">{show((r() as unknown as Record<string, unknown>)[k])}</div>}</For>}>
+                          <div role="gridcell" class="t"><span class="date">{splitTs(r().ts).date} </span>{splitTs(r().ts).time}<span class="ms">{splitTs(r().ts).ms}</span></div>
+                          <div role="gridcell" class="l">{r().level}</div>
+                          <div role="gridcell" class="s">{r().service}</div>
+                          <div role="gridcell">{r().message}</div>
+                        </Show>
+                      </div>
+                    )}</Show>
+                  )}</For>
+                </div>
               </div>
-            );
-          }}</For>
+            </div>
+            <Show when={current()}>{(r) => <Inspector row={r()} onClose={() => { setSelected(null); scroller.focus(); }} />}</Show>
+          </Show>
+        </Show>
+      </div>
+
+      <footer class="status-line" aria-live="polite">
+        <Show when={!query.loading} fallback="Running query…">
+          <Show when={result()?.stats} fallback="No results">
+            {(s) => <>
+              <span><b>{count(rows().length)}</b> rows returned</span>
+              <span>Read {count(s().files)} {s().files === 1 ? "file" : "files"} in place in <b>{count(s().elapsedMs)} ms</b></span>
+              <span>Engine: {s().engine}</span>
+              <span>Transfer: {s().wire === "arrow" ? "Arrow" : "JSON"}</span>
+            </>}
+          </Show>
+        </Show>
+      </footer>
+
+      <Dialog open={confirming()} title="This query reads cold storage" onClose={() => setConfirming(false)}>
+        <p>Cold logs are in Glacier Flexible Retrieval. They have to be restored before they can be scanned, and AWS bills the restore by the GB.</p>
+        <Show when={!est.error} fallback={<p class="tone-error">The estimate for this query is unavailable: {errorText(est.error)}</p>}>
+          <dl class="facts">
+            <div><dt>Data to scan</dt><dd>{quote() ? fmtBytes(quote()!.scanGB) : "Estimating…"}</dd></div>
+            <div><dt>Retrieval cost</dt><dd>{quote() ? `About ${usd(quote()!.costUsd)}` : "Estimating…"}</dd></div>
+            <div><dt>Restore wait</dt><dd>{quote()?.restoreMs ? `About ${(quote()!.restoreMs! / 3.6e6).toLocaleString("en-US", { maximumFractionDigits: 1 })} hours` : `${TIER_ECON.cold.latency.replace("h", " hours")}`} (Standard retrieval)</dd></div>
+          </dl>
+        </Show>
+        <div class="dialog-actions">
+          <button class="btn" onClick={() => setConfirming(false)}>Cancel</button>
+          <button class="btn primary" disabled={est.loading} onClick={() => { setConfirming(false); execute(); }}>Restore and run</button>
         </div>
-      </div>
+      </Dialog>
+    </div>
+  );
+}
 
-      <div class="logs-foot">
-        <span class="count"><b>{query()?.stats.events.toLocaleString() ?? "…"}</b> rows</span>
-        <span class="sep">·</span><span>queried in place · no rehydration</span>
-        <span class="sep">·</span>
-        <span>scanned {query()?.stats.files ?? "…"} files in <b class="mono" style={{ color: "var(--ink)" }}>{query()?.stats.elapsedMs ?? "…"}ms</b></span>
-        <span class="right">
-          <span class="wire-badge">wire: {query()?.stats.wire ?? "…"}</span>
-          <span class="glyph" style={{ color: "var(--copper)" }}>▦</span> parquet on s3 · {query()?.stats.engine ?? "datafusion"}
-        </span>
-      </div>
-
-      <Show when={confirm()}>
-        <div class="scrim open" onClick={(e) => e.target === e.currentTarget && setConfirm(false)}>
-          <div class="modal">
-            <h3><span class="warnico">⚠</span> This query scans cold storage</h3>
-            <p>The <b>cold</b> tier restores from Glacier Flexible before it can be scanned. Cold logs are always queryable — but retrieval is billed by scanned-GB and isn't instant.</p>
-            <div class="modal-grid">
-              <div class="mg"><div class="mk">Scans</div><div class="mv figure danger">~{fmtBytes(est()?.scanGB ?? 0)}</div></div>
-              <div class="mg"><div class="mk">Retrieval cost</div><div class="mv figure danger">~{usd(est()?.costUsd ?? 0)}</div></div>
-              <div class="mg"><div class="mk">Restore wait</div><div class="mv figure">3–5 h</div></div>
-              <div class="mg"><div class="mk">Mode</div><div class="mv figure">Standard</div></div>
-            </div>
-            <div class="modal-actions">
-              <button class="btn" onClick={() => setConfirm(false)}>Cancel</button>
-              <button class="btn primary" style={{ background: "linear-gradient(160deg,var(--warn),#b8801f)" }} onClick={() => { setConfirm(false); execute(); }}>Restore &amp; run</button>
-            </div>
+/** Event volume for the submitted query, errors at the base of each column. */
+function Activity(props: { res: import("solid-js").Resource<import("@/lib/types").ActivityResult>; retry: () => void }) {
+  const [hover, setHover] = createSignal<number | null>(null);
+  const buckets = () => (props.res.error ? [] : props.res.latest?.histogram ?? []);
+  const max = createMemo(() => Math.max(1, ...buckets().map((b) => b.total || 0)));
+  const total = createMemo(() => buckets().reduce((a, b) => ({ total: a.total + (b.total || 0), errors: a.errors + (b.errors || 0) }), { total: 0, errors: 0 }));
+  const shown = () => { const h = hover(); return (h !== null && buckets()[h]) || total(); };
+  return (
+    <div class="activity">
+      <div class="columns" role="img" aria-label={`${count(total().total)} matching events, ${count(total().errors)} errors`} onMouseLeave={() => setHover(null)}>
+        <For each={buckets()}>{(b, i) => (
+          <div onMouseEnter={() => setHover(i())}>
+            <i class="rest" style={{ height: `${((b.total - b.errors) / max()) * 100}%` }} />
+            <i class="err" style={{ height: `${(b.errors / max()) * 100}%` }} />
           </div>
+        )}</For>
+      </div>
+      <div class="chart-ends">
+        <Show when={!props.res.error} fallback={<span>Event volume is unavailable. <button type="button" class="btn quiet" onClick={() => props.retry()}>Try again</button></span>}>
+          <span>Oldest</span>
+          <span>
+            <Show when={!props.res.loading} fallback="Counting events…">
+              {hover() === null ? "" : "In this interval: "}{count(shown().total)} events, <span class={shown().errors ? "tone-error" : ""}>{count(shown().errors)} errors</span>
+            </Show>
+          </span>
+          <span>Newest</span>
+        </Show>
+      </div>
+    </div>
+  );
+}
+
+function Inspector(props: { row: LogRow; onClose: () => void }) {
+  const [copied, setCopied] = createSignal(false);
+  createEffect(on(() => props.row, () => setCopied(false)));
+  const fields = () => cells(props.row).filter(([k, v]) => k !== "message" && k !== "attrs_json" && show(v) !== "");
+  const copy = async () => {
+    const { attrs_json: _raw, ...row } = props.row as LogRow & { attrs_json?: string };
+    try { await navigator.clipboard.writeText(JSON.stringify(row, null, 2)); setCopied(true); } catch { /* clipboard blocked (plain http) */ }
+  };
+  return (
+    <aside class="inspector" aria-label="Log details" onKeyDown={(e) => e.key === "Escape" && props.onClose()}>
+      <header>
+        <h2>Log details</h2>
+        <div>
+          <button class="btn quiet" onClick={copy}>{copied() ? "Copied" : "Copy JSON"}</button>
+          <button class="btn quiet" onClick={() => props.onClose()}>Close</button>
         </div>
-      </Show>
-    </>
+      </header>
+      <Show when={props.row.message}><p class="message">{props.row.message}</p></Show>
+      <dl class="facts">
+        <For each={[...fields(), ...Object.entries(props.row.attrs ?? {})]}>{([k, v]) => <div><dt>{k}</dt><dd>{show(v)}</dd></div>}</For>
+      </dl>
+    </aside>
   );
 }
